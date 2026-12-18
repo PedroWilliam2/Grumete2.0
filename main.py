@@ -1,1 +1,629 @@
-pedro
+"""Grumete: navegador de páginas Simplang feito com pyglet.
+
+Uso:
+    python htmlc.py                 # abre a página de exemplo
+    python htmlc.py pagina.txt      # abre um arquivo Simplang
+    python htmlc.py pagina.html     # converte o HTML para Simplang e abre
+
+Na janela, digite uma URL na barra de endereço e pressione Enter ou clique em "Ir".
+"""
+
+from __future__ import annotations
+
+import argparse
+import queue
+import sys
+import threading
+import webbrowser
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+import pyglet
+from pyglet.graphics import Group
+from pyglet.gui import TextEntry
+from pyglet.window import key, mouse
+
+from fetch import FetchError, FetchResult, build_session, fetch_page
+from html2simplang import html_to_simplang
+from simplang import SPACE_NODE_TAG, Node, Style, parse_document, style_for
+
+MARGIN = 6
+PADDING = 12
+SPACE_HEIGHT = 6
+VIEWPORT_WIDTH = 760
+VIEWPORT_HEIGHT = 520
+MIN_WIDTH = 360
+MIN_HEIGHT = 200
+SCROLL_STEP = 28.0
+BACKGROUND = (1.0, 1.0, 1.0, 1.0)
+
+TOOLBAR_HEIGHT = 44
+STATUS_HEIGHT = 24
+BUTTON_WIDTH = 56
+BUTTON_HEIGHT = 28
+FIELD_PAD = 3
+
+TOOLBAR_BG = (243, 244, 246)
+TOOLBAR_BORDER = (209, 213, 219)
+FIELD_BORDER = (156, 163, 175)
+BUTTON_COLOR = (29, 78, 216)
+BUTTON_HOVER = (30, 64, 175)
+BUTTON_BUSY = (107, 114, 128)
+WHITE = (255, 255, 255, 255)
+
+# tipo de mensagem -> (cor de fundo, cor do texto)
+STATUS_STYLES = {
+    "info": ((243, 244, 246), (55, 65, 81, 255)),
+    "loading": ((219, 234, 254), (30, 64, 175, 255)),
+    "ok": ((220, 252, 231), (22, 101, 52, 255)),
+    "error": ((185, 28, 28), (255, 255, 255, 255)),
+}
+
+SAFE_URL_SCHEMES = {"http", "https", "mailto"}
+HTML_SUFFIXES = {".html", ".htm"}
+
+
+@dataclass
+class RenderItem:
+    node: Node
+    left: float
+    top: float
+    width: float
+    height: float
+    label: pyglet.text.Label | None = None
+    url: str | None = None
+    underline_line: pyglet.shapes.Line | None = None
+
+    def contains(self, doc_x: float, doc_y: float) -> bool:
+        return (
+            self.left <= doc_x <= self.left + self.width
+            and self.top <= doc_y <= self.top + self.height
+        )
+
+
+@dataclass
+class Cursor:
+    """Posição de layout, em coordenadas de documento (y cresce para baixo)."""
+
+    x: float = float(PADDING)
+    y: float = float(PADDING)
+    row_bottom: float = float(PADDING)
+    in_inline_run: bool = False
+
+    def break_row(self) -> None:
+        self.y = self.row_bottom + MARGIN
+        self.x = float(PADDING)
+
+    def end_inline_run(self) -> None:
+        if self.in_inline_run:
+            self.break_row()
+            self.in_inline_run = False
+
+
+def open_url(url: str) -> bool:
+    """Abre a URL no navegador do sistema, só para esquemas seguros."""
+    if urlparse(url).scheme.lower() not in SAFE_URL_SCHEMES:
+        return False
+    webbrowser.open(url)
+    return True
+
+
+def in_box(x: float, y: float, box: tuple[float, float, float, float]) -> bool:
+    left, bottom, right, top = box
+    return left <= x <= right and bottom <= y <= top
+
+
+def make_label(
+    text: str,
+    style: Style,
+    *,
+    x: float = 0,
+    y: float = 0,
+    width: int | None = None,
+    multiline: bool = False,
+    batch: pyglet.graphics.Batch | None = None,
+) -> pyglet.text.Label:
+    return pyglet.text.Label(
+        text,
+        font_size=style.font_size,
+        weight="bold" if style.bold else "normal",
+        color=style.color,
+        x=x,
+        y=y,
+        width=width,
+        multiline=multiline,
+        anchor_x="left",
+        anchor_y="top",
+        batch=batch,
+    )
+
+
+class PygletBrowser(pyglet.window.Window):
+    _ready = False
+
+    def __init__(self, markup: str) -> None:
+        super().__init__(
+            width=VIEWPORT_WIDTH,
+            height=VIEWPORT_HEIGHT,
+            caption="Grumete",
+            resizable=True,
+        )
+        self.set_minimum_size(MIN_WIDTH, MIN_HEIGHT)
+        self.nodes = parse_document(markup)
+        self.batch = pyglet.graphics.Batch()
+        self.items: list[RenderItem] = []
+        self.scroll_y = 0.0
+        self.content_height = float(VIEWPORT_HEIGHT)
+        self.current_url = ""
+
+        self.session = build_session()
+        self._loading = False
+        self._hover_button = False
+        self._status_text = ""
+        self._button_box = (0.0, 0.0, 0.0, 0.0)
+        self._results: queue.Queue[tuple[str, object]] = queue.Queue()
+
+        self.hand_cursor = self.get_system_mouse_cursor(self.CURSOR_HAND)
+        self.default_cursor = self.get_system_mouse_cursor(self.CURSOR_DEFAULT)
+        self.text_cursor = self.get_system_mouse_cursor(self.CURSOR_TEXT)
+
+        self._build_chrome()
+        self._ready = True
+        self._layout_chrome()
+        self._set_status("Pronto. Digite uma URL e pressione Enter ou clique em Ir.", "info")
+        self.rebuild_layout()
+        pyglet.clock.schedule_interval(self._poll_results, 0.1)
+
+    # --- barra de endereço e barra de status ------------------------------
+
+    def _build_chrome(self) -> None:
+        self.ui_batch = pyglet.graphics.Batch()
+        bars = Group(order=0)
+        border = Group(order=1)
+        field_bg = Group(order=2)
+        field = Group(order=3)
+        button = Group(order=4)
+        text = Group(order=5)
+
+        shapes = pyglet.shapes
+        self.toolbar_bg = shapes.Rectangle(0, 0, 1, 1, color=TOOLBAR_BG, batch=self.ui_batch, group=bars)
+        self.toolbar_line = shapes.Rectangle(0, 0, 1, 1, color=TOOLBAR_BORDER, batch=self.ui_batch, group=bars)
+        self.status_bg = shapes.Rectangle(0, 0, 1, 1, color=TOOLBAR_BG, batch=self.ui_batch, group=bars)
+        self.field_border = shapes.Rectangle(0, 0, 1, 1, color=FIELD_BORDER, batch=self.ui_batch, group=border)
+        # O fundo do TextEntry fica 4 px mais estreito que o campo; este cobre a faixa.
+        self.field_bg = shapes.Rectangle(0, 0, 1, 1, color=WHITE[:3], batch=self.ui_batch, group=field_bg)
+
+        self.entry = TextEntry(
+            "",
+            0,
+            0,
+            100,
+            color=WHITE,
+            text_color=(0, 0, 0, 255),
+            caret_color=(0, 0, 0, 255),
+            batch=self.ui_batch,
+            group=field,
+        )
+        self.push_handlers(self.entry)
+        self.entry.set_handler("on_commit", self._on_commit)
+
+        self.button_bg = shapes.Rectangle(0, 0, 1, 1, color=BUTTON_COLOR, batch=self.ui_batch, group=button)
+        self.button_label = pyglet.text.Label(
+            "Ir",
+            font_size=11,
+            weight="bold",
+            color=WHITE,
+            anchor_x="center",
+            anchor_y="center",
+            batch=self.ui_batch,
+            group=text,
+        )
+        self.status_label = pyglet.text.Label(
+            "",
+            font_size=10,
+            anchor_x="left",
+            anchor_y="center",
+            batch=self.ui_batch,
+            group=text,
+        )
+
+    def _layout_chrome(self) -> None:
+        width, height = self.width, self.height
+        center_y = height - TOOLBAR_HEIGHT / 2
+
+        self.toolbar_bg.x, self.toolbar_bg.y = 0, height - TOOLBAR_HEIGHT
+        self.toolbar_bg.width, self.toolbar_bg.height = width, TOOLBAR_HEIGHT
+        self.toolbar_line.x, self.toolbar_line.y = 0, height - TOOLBAR_HEIGHT
+        self.toolbar_line.width, self.toolbar_line.height = width, 1
+
+        button_x = width - PADDING - BUTTON_WIDTH
+        button_y = center_y - BUTTON_HEIGHT / 2
+        self.button_bg.x, self.button_bg.y = button_x, button_y
+        self.button_bg.width, self.button_bg.height = BUTTON_WIDTH, BUTTON_HEIGHT
+        self.button_label.x, self.button_label.y = button_x + BUTTON_WIDTH / 2, center_y
+        self._button_box = (button_x, button_y, button_x + BUTTON_WIDTH, button_y + BUTTON_HEIGHT)
+
+        field_x = PADDING + FIELD_PAD
+        entry_width = max(40, int(button_x - PADDING - FIELD_PAD - field_x))
+        entry_y = int(center_y - self.entry.height / 2)
+        self.entry.width = entry_width
+        self.entry.position = (field_x, entry_y)
+        self.field_border.x, self.field_border.y = field_x - FIELD_PAD, entry_y - FIELD_PAD
+        self.field_border.width = entry_width + 2 * FIELD_PAD
+        self.field_border.height = self.entry.height + 2 * FIELD_PAD
+        self.field_bg.x, self.field_bg.y = field_x - FIELD_PAD + 1, entry_y - FIELD_PAD + 1
+        self.field_bg.width = entry_width + 2 * FIELD_PAD - 2
+        self.field_bg.height = self.entry.height + 2 * FIELD_PAD - 2
+
+        self.status_bg.x, self.status_bg.y = 0, 0
+        self.status_bg.width, self.status_bg.height = width, STATUS_HEIGHT
+        self.status_label.x, self.status_label.y = PADDING, STATUS_HEIGHT / 2
+
+        self._refit_status()
+        self._refresh_button()
+
+    def _set_status(self, text: str, kind: str) -> None:
+        background, foreground = STATUS_STYLES[kind]
+        self.status_bg.color = background
+        self.status_label.color = foreground
+        self._status_text = " ".join(text.split())
+        self._refit_status()
+
+    def _refit_status(self) -> None:
+        max_width = max(20, self.width - 2 * PADDING)
+        text = self._status_text
+        self.status_label.text = text
+        while self.status_label.content_width > max_width and len(text) > 1:
+            text = text[:-1]
+            self.status_label.text = text.rstrip() + "…"
+
+    def _refresh_button(self) -> None:
+        if self._loading:
+            self.button_bg.color = BUTTON_BUSY
+            self.button_label.text = "..."
+        else:
+            self.button_bg.color = BUTTON_HOVER if self._hover_button else BUTTON_COLOR
+            self.button_label.text = "Ir"
+
+    # --- carregamento de páginas -----------------------------------------
+
+    def _on_commit(self, widget: TextEntry, text: str) -> None:
+        self.load(text)
+
+    def load(self, raw_url: str) -> None:
+        """Busca a URL em uma thread; o resultado é aplicado por `_poll_results`."""
+        if self._loading:
+            return
+        self._loading = True
+        self._refresh_button()
+        self._set_status(f"Carregando {raw_url.strip()}".rstrip(), "loading")
+        threading.Thread(target=self._fetch_worker, args=(raw_url,), daemon=True).start()
+
+    def _fetch_worker(self, raw_url: str) -> None:
+        try:
+            self._results.put(("ok", fetch_page(raw_url, session=self.session)))
+        except FetchError as exc:
+            self._results.put(("error", str(exc)))
+        except Exception as exc:  # rede de segurança: nada pode matar a thread em silêncio
+            self._results.put(("error", f"Erro inesperado: {exc!r}"))
+
+    def _poll_results(self, dt: float) -> None:
+        while True:
+            try:
+                kind, payload = self._results.get_nowait()
+            except queue.Empty:
+                return
+            self._finish_load(kind, payload)
+
+    def _finish_load(self, kind: str, payload: object) -> None:
+        self._loading = False
+        self._refresh_button()
+
+        if kind == "error":
+            message = f"Erro: {payload}"
+            print(f"[Grumete] {message}", file=sys.stderr)
+            self._set_status(message, "error")
+            return
+
+        result: FetchResult = payload  # type: ignore[assignment]
+        self.nodes = parse_document(result.markup)
+        self.current_url = result.url
+        self.entry.value = result.url
+        self.scroll_y = 0.0
+        self.set_caption(f"Grumete — {urlparse(result.url).netloc}")
+        self.rebuild_layout()
+
+        message = f"{result.status} OK · {result.size / 1024:.1f} KB · {result.elapsed:.2f}s"
+        if not self.nodes:
+            message += " · a página não tem conteúdo de texto"
+        self._set_status(message, "ok")
+
+    # --- coordenadas -----------------------------------------------------
+
+    @property
+    def viewport_height(self) -> float:
+        return max(1.0, self.height - TOOLBAR_HEIGHT - STATUS_HEIGHT)
+
+    def _to_pyglet_y(self, doc_top: float) -> float:
+        return self.height - TOOLBAR_HEIGHT - (doc_top - self.scroll_y)
+
+    def _doc_y(self, window_y: float) -> float:
+        return (self.height - window_y) - TOOLBAR_HEIGHT + self.scroll_y
+
+    def _max_scroll(self) -> float:
+        return max(0.0, self.content_height - self.viewport_height)
+
+    # --- layout do conteúdo ---------------------------------------------
+
+    def rebuild_layout(self) -> None:
+        self.batch = pyglet.graphics.Batch()
+        self.items.clear()
+
+        content_width = max(120, self.width - 2 * PADDING)
+        cursor = Cursor()
+
+        for node in self.nodes:
+            style = style_for(node)
+            if node.display == "block":
+                self._layout_block(node, style, cursor, content_width)
+            else:
+                self._layout_inline(node, style, cursor, content_width)
+
+        bottom = cursor.row_bottom if cursor.in_inline_run else cursor.y
+        self.content_height = bottom + PADDING
+        self.scroll_y = min(self.scroll_y, self._max_scroll())
+        self._sync_positions()
+
+    @staticmethod
+    def _url_for(node: Node) -> str | None:
+        return node.attrs.get("url") if node.tag == "link" else None
+
+    def _layout_block(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
+        cursor.end_inline_run()
+
+        if node.tag == SPACE_NODE_TAG:
+            item = RenderItem(
+                node=node,
+                left=float(PADDING),
+                top=cursor.y,
+                width=float(content_width),
+                height=float(SPACE_HEIGHT),
+            )
+        else:
+            label = make_label(
+                node.text,
+                style,
+                x=PADDING,
+                y=self._to_pyglet_y(cursor.y),
+                width=content_width,
+                multiline=True,
+                batch=self.batch,
+            )
+            item = RenderItem(
+                node=node,
+                label=label,
+                left=float(PADDING),
+                top=cursor.y,
+                width=float(content_width),
+                height=float(label.content_height),
+                url=self._url_for(node),
+            )
+
+        self.items.append(item)
+        cursor.y = item.top + item.height + MARGIN
+        cursor.row_bottom = cursor.y
+        cursor.x = float(PADDING)
+
+    def _layout_inline(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
+        natural_w = float(make_label(node.text, style).content_width)
+        remaining_w = (PADDING + content_width) - cursor.x
+
+        if cursor.in_inline_run and natural_w > remaining_w:
+            cursor.break_row()
+            remaining_w = float(content_width)
+
+        needs_wrap = natural_w > remaining_w
+        draw_w = remaining_w if needs_wrap else natural_w
+
+        label = make_label(
+            node.text,
+            style,
+            x=cursor.x,
+            y=self._to_pyglet_y(cursor.y),
+            width=int(max(1, draw_w)) if needs_wrap else None,
+            multiline=needs_wrap,
+            batch=self.batch,
+        )
+        actual_w = float(label.content_width)
+        actual_h = float(label.content_height)
+
+        underline_line = None
+        if style.underline:
+            line_y = self._to_pyglet_y(cursor.y + actual_h - 1)
+            underline_line = pyglet.shapes.Line(
+                cursor.x,
+                line_y,
+                cursor.x + actual_w,
+                line_y,
+                thickness=1,
+                color=style.color[:3],
+                batch=self.batch,
+            )
+
+        item = RenderItem(
+            node=node,
+            label=label,
+            left=cursor.x,
+            top=cursor.y,
+            width=actual_w,
+            height=actual_h,
+            url=self._url_for(node),
+            underline_line=underline_line,
+        )
+        self.items.append(item)
+
+        cursor.in_inline_run = True
+        cursor.x = item.left + item.width + MARGIN
+        cursor.row_bottom = max(cursor.row_bottom, item.top + item.height)
+
+    def _sync_positions(self) -> None:
+        for item in self.items:
+            if item.label is not None:
+                item.label.y = self._to_pyglet_y(item.top)
+            if item.underline_line is not None:
+                line_y = self._to_pyglet_y(item.top + item.height - 1)
+                item.underline_line.y = line_y
+                item.underline_line.y2 = line_y
+
+    # --- interação -------------------------------------------------------
+
+    def _link_at(self, x: float, window_y: float) -> str | None:
+        from_top = self.height - window_y
+        if not (TOOLBAR_HEIGHT <= from_top <= self.height - STATUS_HEIGHT):
+            return None  # clique na barra de endereço ou na barra de status
+        doc_y = self._doc_y(window_y)
+        for item in self.items:
+            if item.url and item.contains(x, doc_y):
+                return item.url
+        return None
+
+    def on_resize(self, width: int, height: int) -> None:
+        super().on_resize(width, height)
+        if self._ready:
+            self._layout_chrome()
+            self.rebuild_layout()
+
+    def on_close(self) -> None:
+        pyglet.clock.unschedule(self._poll_results)
+        super().on_close()
+
+    def on_mouse_scroll(self, x: int, y: int, scroll_x: float, scroll_y: float) -> None:
+        self.scroll_y = min(max(0.0, self.scroll_y - scroll_y * SCROLL_STEP), self._max_scroll())
+        self._sync_positions()
+
+    def on_mouse_motion(self, x: int, y: int, dx: int, dy: int) -> None:
+        hover_button = in_box(x, y, self._button_box)
+        if hover_button != self._hover_button:
+            self._hover_button = hover_button
+            self._refresh_button()
+
+        if hover_button or self._link_at(x, y) is not None:
+            cursor = self.hand_cursor
+        elif in_box(x, y, self.entry.aabb):
+            cursor = self.text_cursor
+        else:
+            cursor = self.default_cursor
+        self.set_mouse_cursor(cursor)
+
+    def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> None:
+        if button != mouse.LEFT:
+            return
+
+        if in_box(x, y, self._button_box):
+            self.load(self.entry.value)
+            return
+
+        url = self._link_at(x, y)
+        if url:
+            target = urljoin(self.current_url, url)
+            if not open_url(target):
+                self._set_status(f"Erro: link não aberto (esquema não permitido): {target}", "error")
+
+    def on_key_press(self, symbol: int, modifiers: int) -> None:
+        if self.entry.focus:
+            if symbol == key.V and modifiers & (key.MOD_CTRL | key.MOD_COMMAND):
+                self._paste_into_entry()
+                return
+            if symbol == key.ESCAPE:
+                self.entry.focus = False  # Esc sai do campo em vez de fechar a janela
+                return
+        super().on_key_press(symbol, modifiers)
+
+    def _paste_into_entry(self) -> None:
+        try:
+            clipboard = self.get_clipboard_text()
+        except Exception:
+            return
+        lines = [line.strip() for line in (clipboard or "").splitlines() if line.strip()]
+        if lines:
+            self.entry.on_text(lines[0])
+
+    def on_draw(self) -> None:
+        pyglet.gl.glClearColor(*BACKGROUND)
+        self.clear()
+        self.batch.draw()
+        self.ui_batch.draw()  # por último: cobre o conteúdo que rola por baixo das barras
+
+
+SAMPLE_PAGE = """
+<page>
+
+<title>
+    Grumete "navegador" padrão para a Simplang
+</title>
+
+<subtitle:1>
+    O que é?
+</subtitle:1>
+
+<paragrafer>
+    O Grumete é um navegador feito em Python com pyglet ele renderiza páginas Simplang
+    </paragrafer>
+
+<space>
+
+<subtitle:1>
+O que é Simplang?
+</subtitle:1>
+
+<paragrafer>
+    Linguagem de marcação criada por mim em sei lá 5 horas ela é bem simples mas cumpre bem seu papel mais detalhes em:
+</paragrafer>
+
+<link url=https://foda-se.com>
+Documentação
+</link>
+
+<space>
+
+<subtitle:2>
+    Porque Grumete?
+</subtitle:2>
+
+<paragrafer>
+O porque deste nome horroroso é que Grumete era o nome dado a ajudantes de navegação antigamente.
+</paragrafer>
+
+<space>
+
+<subtitle:3>
+Funciona?
+</subtitle:3>
+
+<paragrafer>
+Sem duvidas não para acessar um Google mas pretendo avançar no projeto
+</paragrafer>
+
+</page>"""
+
+
+def load_markup(path: Path) -> str:
+    text = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() in HTML_SUFFIXES:
+        return html_to_simplang(text)
+    return text
+
+
+def main(argv: list[str] | None = None) -> None:
+    cli = argparse.ArgumentParser(description="Grumete, o navegador da Simplang.")
+    cli.add_argument("arquivo", nargs="?", type=Path, help="arquivo Simplang ou HTML")
+    args = cli.parse_args(argv)
+
+    markup = load_markup(args.arquivo) if args.arquivo else SAMPLE_PAGE
+    PygletBrowser(markup)
+    pyglet.app.run()
+
+
+if __name__ == "__main__":
+    main()
