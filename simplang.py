@@ -1,0 +1,142 @@
+"""Núcleo da Simplang: modelo de nós, parser, serialização e estilos."""
+
+from __future__ import annotations
+
+import html
+import re
+from dataclasses import dataclass, field
+
+TOKEN_RE = re.compile(r"<(/?)([a-zA-Z0-9_:]+)([^>]*)>|([^<]+)", re.DOTALL)
+ATTR_RE = re.compile(
+    r'([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))'
+)
+
+SPACE_TAGS = {"space", "espace"}
+SPACE_NODE_TAG = "espace"
+DISPLAYS = {"block", "inline"}
+
+TEXT_COLOR = (17, 24, 39, 255)
+HEADING_COLOR = (31, 41, 55, 255)
+LINK_COLOR = (29, 78, 216, 255)
+SUBTITLE_SIZES = {1: 18, 2: 15, 3: 13}
+
+
+@dataclass
+class Node:
+    tag: str
+    attrs: dict[str, str] = field(default_factory=dict)
+    text: str = ""
+    display: str = "block"
+
+
+@dataclass(frozen=True)
+class Style:
+    font_size: int
+    bold: bool = False
+    color: tuple[int, int, int, int] = TEXT_COLOR
+    underline: bool = False
+
+
+def base_tag(tag: str) -> str:
+    """'subtitle:2' -> 'subtitle'."""
+    return tag.split(":", 1)[0]
+
+
+def default_display(tag: str) -> str:
+    return "inline" if tag == "link" else "block"
+
+
+def parse_attrs(raw: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for match in ATTR_RE.finditer(raw):
+        key = match.group(1).lower()
+        value = next((g for g in match.groups()[1:] if g is not None), "")
+        attrs[key] = html.unescape(value)
+    return attrs
+
+
+def parse_document(source: str) -> list[Node]:
+    """Converte texto Simplang em uma lista plana de nós.
+
+    - `<space>` não tem tag de fechamento.
+    - O fechamento é tolerante: `</subtitle>` fecha `<subtitle:1>`.
+    - Uma tag aberta sem fechamento é encerrada quando outra tag começa.
+    - Entidades (&lt; &gt; &amp; ...) são decodificadas no texto e nos atributos.
+    """
+    nodes: list[Node] = []
+    current: Node | None = None
+
+    def commit() -> None:
+        nonlocal current
+        if current is not None:
+            text = " ".join(html.unescape(current.text).split())
+            if text:
+                current.text = text
+                nodes.append(current)
+            current = None
+
+    for match in TOKEN_RE.finditer(source):
+        closing, tag_name, raw_attrs, text_chunk = match.groups()
+
+        if text_chunk is not None:
+            if current is not None:
+                current.text += text_chunk
+            continue
+
+        tag = tag_name.lower()
+
+        if tag == "page":
+            commit()
+            continue
+
+        if tag in SPACE_TAGS:
+            if not closing:
+                commit()
+                nodes.append(Node(tag=SPACE_NODE_TAG))
+            continue
+
+        if closing:
+            if current is not None and base_tag(current.tag) == base_tag(tag):
+                commit()
+            continue
+
+        commit()
+        attrs = parse_attrs(raw_attrs or "")
+        display = attrs.get("display", default_display(tag)).lower()
+        if display not in DISPLAYS:
+            display = default_display(tag)
+        current = Node(tag=tag, attrs=attrs, display=display)
+
+    commit()
+    return nodes
+
+
+def serialize_node(node: Node) -> str:
+    if node.tag == SPACE_NODE_TAG:
+        return "<space>"
+    attrs = "".join(
+        f' {key}="{html.escape(value, quote=True)}"' for key, value in node.attrs.items()
+    )
+    text = html.escape(node.text, quote=False)
+    return f"<{node.tag}{attrs}>\n    {text}\n</{node.tag}>"
+
+
+def serialize_document(nodes: list[Node]) -> str:
+    parts = ["<page>", *(serialize_node(node) for node in nodes), "</page>"]
+    return "\n\n".join(parts) + "\n"
+
+
+def style_for(node: Node) -> Style:
+    if node.tag == "title":
+        return Style(22, bold=True)
+
+    if base_tag(node.tag) == "subtitle":
+        _, _, level_str = node.tag.partition(":")
+        level = int(level_str) if level_str.isdigit() else 1
+        level = min(max(level, 1), 3)
+        return Style(SUBTITLE_SIZES[level], bold=True, color=HEADING_COLOR)
+
+    if node.tag == "link":
+        return Style(12, color=LINK_COLOR, underline=True)
+
+    return Style(12)
