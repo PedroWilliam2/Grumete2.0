@@ -33,6 +33,10 @@ PADDING = 12
 SPACE_HEIGHT = 6
 CONTROL_PAD_X = 12
 CONTROL_PAD_Y = 7
+INPUT_MAX_WIDTH = 360
+INPUT_HEIGHT = 30
+BUTTON_MIN_WIDTH = 64.0
+BUTTON_HEIGHT = 28.0
 VIEWPORT_WIDTH = 760
 VIEWPORT_HEIGHT = 520
 MIN_WIDTH = 360
@@ -43,7 +47,6 @@ BACKGROUND = (1.0, 1.0, 1.0, 1.0)
 TOOLBAR_HEIGHT = 44
 STATUS_HEIGHT = 24
 BUTTON_WIDTH = 56
-BUTTON_HEIGHT = 28
 FIELD_PAD = 3
 
 TOOLBAR_BG = (243, 244, 246)
@@ -168,6 +171,7 @@ class PygletBrowser(pyglet.window.Window):
         self.doc_bg_group = Group(order=1)
         self.doc_fg_group = Group(order=2)
         self.items: list[RenderItem] = []
+        self.focused_input: RenderItem | None = None
         self.scroll_y = 0.0
         self.content_height = float(VIEWPORT_HEIGHT)
         self.current_url = ""
@@ -374,6 +378,7 @@ class PygletBrowser(pyglet.window.Window):
     def rebuild_layout(self) -> None:
         self.batch = pyglet.graphics.Batch()
         self.items.clear()
+        self.focused_input = None
 
         content_width = max(120, self.width - 2 * PADDING)
         cursor = Cursor()
@@ -438,8 +443,8 @@ class PygletBrowser(pyglet.window.Window):
         elif node.tag == "input":
             default_value = node.text
             probe = make_label(default_value or " ", style)
-            box_h = float(max(26, probe.content_height + 2 * CONTROL_PAD_Y))
-            box_w = float(content_width)
+            box_h = float(max(INPUT_HEIGHT, probe.content_height + 2 * CONTROL_PAD_Y))
+            box_w = float(min(content_width, INPUT_MAX_WIDTH))
             border, rect = self._make_box(
                 float(PADDING),
                 cursor.y,
@@ -496,9 +501,10 @@ class PygletBrowser(pyglet.window.Window):
 
     def _layout_inline(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
         if node.tag == "button":
-            probe = make_label(node.text or "Botão", style)
-            natural_w = float(probe.content_width + 2 * CONTROL_PAD_X)
-            actual_h = float(max(26, probe.content_height + 2 * CONTROL_PAD_Y))
+            btn_text = node.text or "Botão"
+            probe = make_label(btn_text, style)
+            natural_w = max(BUTTON_MIN_WIDTH, float(probe.content_width + 2 * CONTROL_PAD_X))
+            actual_h = max(BUTTON_HEIGHT, float(probe.content_height + 2 * CONTROL_PAD_Y))
             remaining_w = (PADDING + content_width) - cursor.x
 
             if cursor.in_inline_run and natural_w > remaining_w:
@@ -515,7 +521,7 @@ class PygletBrowser(pyglet.window.Window):
                 BTN_VISUAL_BORDER,
             )
             label = make_label(
-                node.text,
+                btn_text,
                 style,
                 x=cursor.x + actual_w / 2,
                 y=self._to_pyglet_y(cursor.y + actual_h / 2),
@@ -609,17 +615,55 @@ class PygletBrowser(pyglet.window.Window):
                 item.underline_line.y = line_y
                 item.underline_line.y2 = line_y
 
-    # --- interação -------------------------------------------------------
+    # --- interação e formulário ------------------------------------------
 
-    def _link_at(self, x: float, window_y: float) -> str | None:
+    def _item_at(self, x: float, window_y: float, tag: str) -> RenderItem | None:
         from_top = self.height - window_y
         if not (TOOLBAR_HEIGHT <= from_top <= self.height - STATUS_HEIGHT):
-            return None  # clique na barra de endereço ou na barra de status
+            return None
         doc_y = self._doc_y(window_y)
         for item in self.items:
-            if item.url and item.contains(x, doc_y):
-                return item.url
+            if item.node.tag == tag and item.contains(x, doc_y):
+                return item
         return None
+
+    def _link_at(self, x: float, window_y: float) -> str | None:
+        item = self._item_at(x, window_y, "link")
+        return item.url if item else None
+
+    def _set_focused_input(self, target: RenderItem | None) -> None:
+        if self.focused_input is target:
+            return
+        if self.focused_input is not None and self.focused_input.box_border is not None:
+            self.focused_input.box_border.color = INPUT_BORDER
+        self.focused_input = target
+        if self.focused_input is not None:
+            self.entry.focus = False
+            if self.focused_input.box_border is not None:
+                self.focused_input.box_border.color = BUTTON_COLOR
+
+    def _sync_input_label(self, item: RenderItem) -> None:
+        if item.label is not None:
+            item.label.text = item.node.text
+
+    def _submit_form_around(self, button_item: RenderItem) -> None:
+        """Coleta os inputs anteriores a esse botão e mostra o resumo na barra de status."""
+        try:
+            btn_idx = self.items.index(button_item)
+        except ValueError:
+            btn_idx = len(self.items)
+
+        values: list[str] = []
+        for idx, item in enumerate(self.items[:btn_idx]):
+            if item.node.tag == "input":
+                name = item.node.attrs.get("name") or f"campo {len(values) + 1}"
+                values.append(f"{name}={item.node.text!r}")
+
+        btn_label = button_item.node.text or "Botão"
+        if values:
+            self._set_status(f"[{btn_label}] -> " + ", ".join(values), "ok")
+        else:
+            self._set_status(f"[{btn_label}] clicado (nenhum input antes deste botão)", "info")
 
     def on_resize(self, width: int, height: int) -> None:
         super().on_resize(width, height)
@@ -641,9 +685,13 @@ class PygletBrowser(pyglet.window.Window):
             self._hover_button = hover_button
             self._refresh_button()
 
-        if hover_button or self._link_at(x, y) is not None:
+        if (
+            hover_button
+            or self._link_at(x, y) is not None
+            or self._item_at(x, y, "button") is not None
+        ):
             cursor = self.hand_cursor
-        elif in_box(x, y, self.entry.aabb):
+        elif in_box(x, y, self.entry.aabb) or self._item_at(x, y, "input") is not None:
             cursor = self.text_cursor
         else:
             cursor = self.default_cursor
@@ -654,7 +702,20 @@ class PygletBrowser(pyglet.window.Window):
             return
 
         if in_box(x, y, self._button_box):
+            self._set_focused_input(None)
             self.load(self.entry.value)
+            return
+
+        clicked_input = self._item_at(x, y, "input")
+        if clicked_input is not None:
+            self._set_focused_input(clicked_input)
+            return
+
+        self._set_focused_input(None)
+
+        clicked_button = self._item_at(x, y, "button")
+        if clicked_button is not None:
+            self._submit_form_around(clicked_button)
             return
 
         url = self._link_at(x, y)
@@ -670,7 +731,24 @@ class PygletBrowser(pyglet.window.Window):
         elif not open_url(target):
             self._set_status(f"Erro: link não aberto (esquema não permitido): {target}", "error")
 
+    def on_text(self, text: str) -> None:
+        if self.focused_input is not None:
+            clean = "".join(ch for ch in text if ch.isprintable())
+            if clean:
+                self.focused_input.node.text += clean
+                self._sync_input_label(self.focused_input)
+            return
+        super().on_text(text)
+
     def on_key_press(self, symbol: int, modifiers: int) -> None:
+        if self.focused_input is not None:
+            if symbol == key.BACKSPACE:
+                self.focused_input.node.text = self.focused_input.node.text[:-1]
+                self._sync_input_label(self.focused_input)
+                return
+            if symbol == key.ESCAPE:
+                self._set_focused_input(None)
+                return
         if self.entry.focus:
             if symbol == key.V and modifiers & (key.MOD_CTRL | key.MOD_COMMAND):
                 self._paste_into_entry()

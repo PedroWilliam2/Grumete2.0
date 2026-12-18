@@ -1,4 +1,4 @@
-"""Conversor simples de HTML para Simplang.
+"""Conversor de HTML para Simplang usando BeautifulSoup.
 
 Mapeamento:
     <h1>                 -> <title>
@@ -8,14 +8,10 @@ Mapeamento:
     <p>, <div>, ...      -> <paragrafer>
     <li>                 -> <paragrafer> com prefixo "• "
     <a href="...">       -> <link url="...">
-    <input>...</input>   -> <input> (block; texto interno é o valor padrão)
+    <input ...>          -> <input> (block; usa value ou placeholder; ignora hidden)
     <button>...</button> -> <button> (inline; apenas visual)
     <hr>                 -> <space>
     <title> (head)       -> <title>, só se o documento não tiver <h1>
-
-Limitações: a Simplang não tem aninhamento, então um parágrafo com link,
-input ou button é dividido em nós separados. Imagens, scripts e estilos são
-ignorados e a formatação inline (negrito, itálico...) é descartada.
 
 Uso:
     python html2simplang.py entrada.html [-o saida.txt]
@@ -25,11 +21,14 @@ from __future__ import annotations
 
 import argparse
 import sys
-from html.parser import HTMLParser
+
+from bs4 import BeautifulSoup, NavigableString, Tag
 
 from simplang import SPACE_NODE_TAG, Node, base_tag, serialize_document
 
 IGNORED_TAGS = {"script", "style", "noscript", "template", "svg", "iframe", "canvas", "object"}
+HIDDEN_INPUT_TYPES = {"hidden"}
+SUBMIT_INPUT_TYPES = {"submit", "button", "reset"}
 
 HEADINGS = {
     "h1": "title",
@@ -50,27 +49,24 @@ PARAGRAPH = "paragrafer"
 LIST_PREFIX = "• "
 
 
-def _clean(parts: list[str]) -> str:
-    return " ".join("".join(parts).split())
+def _clean(text: str) -> str:
+    return " ".join(text.split())
 
 
-class _Converter(HTMLParser):
+def _attr_str(tag: Tag, name: str) -> str:
+    val = tag.get(name)
+    if isinstance(val, list):
+        val = " ".join(str(x) for x in val)
+    return _clean(str(val)) if val is not None else ""
+
+
+class _SoupConverter:
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
         self.nodes: list[Node] = []
         self.html_title = ""
         self._kind = PARAGRAPH
-        self._text: list[str] = []
+        self._buf: list[str] = []
         self._prefix = ""
-        self._skip_depth = 0
-        self._in_title = False
-        self._title_parts: list[str] = []
-        self._link_url: str | None = None
-        self._link_parts: list[str] = []
-        self._control_tag: str | None = None
-        self._control_parts: list[str] = []
-
-    # --- saída -----------------------------------------------------------
 
     def _add_space(self) -> None:
         if self.nodes and self.nodes[-1].tag != SPACE_NODE_TAG:
@@ -82,8 +78,8 @@ class _Converter(HTMLParser):
         self.nodes.append(node)
 
     def _flush(self) -> None:
-        text = _clean(self._text)
-        self._text = []
+        text = _clean("".join(self._buf))
+        self._buf.clear()
         if not text:
             return
         if self._prefix:
@@ -91,112 +87,98 @@ class _Converter(HTMLParser):
             self._prefix = ""
         self._emit(Node(tag=self._kind, text=text))
 
-    def _open_link(self, href: str | None) -> None:
-        self._close_link()
-        self._close_control()
+    def _handle_input(self, el: Tag) -> None:
+        input_type = _attr_str(el, "type").lower()
+        if input_type in HIDDEN_INPUT_TYPES:
+            return
+
+        if input_type in SUBMIT_INPUT_TYPES:
+            self._handle_button(el)
+            return
+
+        self._flush()
+        inner = _clean(el.get_text(" ", strip=True))
+        default_value = inner or _attr_str(el, "value") or _attr_str(el, "placeholder")
+        self._emit(Node(tag="input", text=default_value, display="block"))
+
+    def _handle_button(self, el: Tag) -> None:
+        self._flush()
+        inner = _clean(el.get_text(" ", strip=True))
+        label = inner or _attr_str(el, "value") or _attr_str(el, "aria-label") or "Botão"
+        self._emit(Node(tag="button", text=label, display="inline"))
+
+    def _handle_link(self, el: Tag) -> None:
+        href = _attr_str(el, "href")
         if not href:
+            self._buf.append(" " + el.get_text(" ", strip=True) + " ")
             return
         self._flush()
-        self._link_url = href
-        self._link_parts = []
+        text = _clean(el.get_text(" ", strip=True)) or href
+        self._emit(Node(tag="link", attrs={"url": href}, text=text, display="inline"))
 
-    def _close_link(self) -> None:
-        if self._link_url is None:
+    def walk(self, node: NavigableString | Tag) -> None:
+        if isinstance(node, NavigableString):
+            self._buf.append(str(node))
             return
-        text = _clean(self._link_parts) or self._link_url
-        self._emit(Node(tag="link", attrs={"url": self._link_url}, text=text, display="inline"))
-        self._link_url = None
-        self._link_parts = []
 
-    def _open_control(self, tag: str) -> None:
-        self._close_link()
-        self._close_control()
-        self._flush()
-        self._control_tag = tag
-        self._control_parts = []
-
-    def _close_control(self) -> None:
-        if self._control_tag is None:
+        if not isinstance(node, Tag):
             return
-        text = _clean(self._control_parts)
-        display = "block" if self._control_tag == "input" else "inline"
-        self._emit(Node(tag=self._control_tag, text=text, display=display))
-        self._control_tag = None
-        self._control_parts = []
 
-    # --- eventos do HTMLParser ------------------------------------------
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in IGNORED_TAGS:
-            self._skip_depth += 1
-            return
-        if self._skip_depth:
+        tag = (node.name or "").lower()
+        if not tag or tag in IGNORED_TAGS:
             return
 
         if tag == "title":
-            self._in_title = True
-        elif tag in HEADINGS:
-            self._close_control()
+            if not self.html_title:
+                self.html_title = _clean(node.get_text(" ", strip=True))
+            return
+
+        if tag == "br":
+            self._buf.append(" ")
+            return
+
+        if tag == "hr":
+            self._flush()
+            self._add_space()
+            return
+
+        if tag == "a":
+            self._handle_link(node)
+            return
+
+        if tag == "input":
+            self._handle_input(node)
+            return
+
+        if tag == "button":
+            self._handle_button(node)
+            return
+
+        if tag in HEADINGS:
             self._flush()
             self._prefix = ""
             self._kind = HEADINGS[tag]
-        elif tag in BLOCK_TAGS:
-            self._close_control()
+            for child in node.children:
+                self.walk(child)
             self._flush()
+            self._kind = PARAGRAPH
+            return
+
+        if tag in BLOCK_TAGS:
+            self._flush()
+            prev_kind, prev_prefix = self._kind, self._prefix
             self._kind = PARAGRAPH
             self._prefix = LIST_PREFIX if tag == "li" else ""
-        elif tag == "br":
-            if self._control_tag is not None:
-                self._control_parts.append(" ")
-            else:
-                self._text.append(" ")
-        elif tag == "hr":
-            self._close_control()
+            for child in node.children:
+                self.walk(child)
             self._flush()
-            self._add_space()
-        elif tag == "a":
-            self._open_link(dict(attrs).get("href"))
-        elif tag in {"input", "button"}:
-            self._open_control(tag)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in IGNORED_TAGS:
-            self._skip_depth = max(0, self._skip_depth - 1)
-            return
-        if self._skip_depth:
+            self._kind, self._prefix = prev_kind, prev_prefix
             return
 
-        if tag == "title":
-            self._in_title = False
-            self.html_title = _clean(self._title_parts)
-            self._title_parts = []
-        elif tag == "a":
-            self._close_link()
-        elif tag == self._control_tag:
-            self._close_control()
-        elif tag in HEADINGS or tag in BLOCK_TAGS:
-            self._close_control()
-            self._flush()
-            self._kind = PARAGRAPH
-            self._prefix = ""
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth:
-            return
-        if self._in_title:
-            self._title_parts.append(data)
-        elif self._link_url is not None:
-            self._link_parts.append(data)
-        elif self._control_tag is not None:
-            self._control_parts.append(data)
-        else:
-            self._text.append(data)
-
-    # --- resultado -------------------------------------------------------
+        for child in node.children:
+            self.walk(child)
 
     def finish(self) -> list[Node]:
-        self._close_link()
-        self._close_control()
         self._flush()
 
         nodes = list(self.nodes)
@@ -204,20 +186,20 @@ class _Converter(HTMLParser):
             nodes = [Node(tag="title", text=self.html_title), Node(tag=SPACE_NODE_TAG), *nodes]
 
         tidy: list[Node] = []
-        for node in nodes:
-            if node.tag == SPACE_NODE_TAG and (not tidy or tidy[-1].tag == SPACE_NODE_TAG):
+        for n in nodes:
+            if n.tag == SPACE_NODE_TAG and (not tidy or tidy[-1].tag == SPACE_NODE_TAG):
                 continue
-            tidy.append(node)
+            tidy.append(n)
         while tidy and tidy[-1].tag == SPACE_NODE_TAG:
             tidy.pop()
         return tidy
 
 
 def html_to_nodes(source: str) -> list[Node]:
-    parser = _Converter()
-    parser.feed(source)
-    parser.close()
-    return parser.finish()
+    soup = BeautifulSoup(source, "html.parser")
+    converter = _SoupConverter()
+    converter.walk(soup)
+    return converter.finish()
 
 
 def html_to_simplang(source: str) -> str:
