@@ -18,6 +18,8 @@ DISPLAYS = {"block", "inline"}
 TEXT_COLOR = (17, 24, 39, 255)
 HEADING_COLOR = (31, 41, 55, 255)
 LINK_COLOR = (29, 78, 216, 255)
+INPUT_TEXT_COLOR = (55, 65, 81, 255)
+BUTTON_TEXT_COLOR = (255, 255, 255, 255)
 SUBTITLE_SIZES = {1: 18, 2: 15, 3: 13}
 
 
@@ -43,7 +45,9 @@ def base_tag(tag: str) -> str:
 
 
 def default_display(tag: str) -> str:
-    return "inline" if tag == "link" else "block"
+    if tag in {"link", "button"}:
+        return "inline"
+    return "block"
 
 
 def parse_attrs(raw: str) -> dict[str, str]:
@@ -70,7 +74,7 @@ def parse_document(source: str) -> list[Node]:
         nonlocal current
         if current is not None:
             text = " ".join(html.unescape(current.text).split())
-            if text:
+            if text or current.tag in {"input", "button"}:
                 current.text = text
                 nodes.append(current)
             current = None
@@ -114,8 +118,11 @@ def parse_document(source: str) -> list[Node]:
 def serialize_node(node: Node) -> str:
     if node.tag == SPACE_NODE_TAG:
         return "<space>"
+    out_attrs = dict(node.attrs)
+    if node.display in DISPLAYS and node.display != default_display(node.tag):
+        out_attrs["display"] = node.display
     attrs = "".join(
-        f' {key}="{html.escape(value, quote=True)}"' for key, value in node.attrs.items()
+        f' {key}="{html.escape(value, quote=True)}"' for key, value in out_attrs.items()
     )
     text = html.escape(node.text, quote=False)
     return f"<{node.tag}{attrs}>\n    {text}\n</{node.tag}>"
@@ -138,5 +145,11 @@ def style_for(node: Node) -> Style:
 
     if node.tag == "link":
         return Style(12, color=LINK_COLOR, underline=True)
+
+    if node.tag == "input":
+        return Style(12, color=INPUT_TEXT_COLOR)
+
+    if node.tag == "button":
+        return Style(12, bold=True, color=BUTTON_TEXT_COLOR)
 
     return Style(12)

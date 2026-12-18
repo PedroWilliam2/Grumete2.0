@@ -31,6 +31,8 @@ from simplang import SPACE_NODE_TAG, Node, Style, parse_document, style_for
 MARGIN = 6
 PADDING = 12
 SPACE_HEIGHT = 6
+CONTROL_PAD_X = 12
+CONTROL_PAD_Y = 7
 VIEWPORT_WIDTH = 760
 VIEWPORT_HEIGHT = 520
 MIN_WIDTH = 360
@@ -47,6 +49,10 @@ FIELD_PAD = 3
 TOOLBAR_BG = (243, 244, 246)
 TOOLBAR_BORDER = (209, 213, 219)
 FIELD_BORDER = (156, 163, 175)
+INPUT_BG = (249, 250, 251)
+INPUT_BORDER = (156, 163, 175)
+BTN_VISUAL_BG = (29, 78, 216)
+BTN_VISUAL_BORDER = (30, 64, 175)
 BUTTON_COLOR = (29, 78, 216)
 BUTTON_HOVER = (30, 64, 175)
 BUTTON_BUSY = (107, 114, 128)
@@ -74,6 +80,8 @@ class RenderItem:
     label: pyglet.text.Label | None = None
     url: str | None = None
     underline_line: pyglet.shapes.Line | None = None
+    box_border: pyglet.shapes.Rectangle | None = None
+    box_rect: pyglet.shapes.Rectangle | None = None
 
     def contains(self, doc_x: float, doc_y: float) -> bool:
         return (
@@ -122,7 +130,10 @@ def make_label(
     y: float = 0,
     width: int | None = None,
     multiline: bool = False,
+    anchor_x: str = "left",
+    anchor_y: str = "top",
     batch: pyglet.graphics.Batch | None = None,
+    group: Group | None = None,
 ) -> pyglet.text.Label:
     return pyglet.text.Label(
         text,
@@ -133,9 +144,10 @@ def make_label(
         y=y,
         width=width,
         multiline=multiline,
-        anchor_x="left",
-        anchor_y="top",
+        anchor_x=anchor_x,
+        anchor_y=anchor_y,
         batch=batch,
+        group=group,
     )
 
 
@@ -152,6 +164,9 @@ class PygletBrowser(pyglet.window.Window):
         self.set_minimum_size(MIN_WIDTH, MIN_HEIGHT)
         self.nodes = parse_document(markup)
         self.batch = pyglet.graphics.Batch()
+        self.doc_border_group = Group(order=0)
+        self.doc_bg_group = Group(order=1)
+        self.doc_fg_group = Group(order=2)
         self.items: list[RenderItem] = []
         self.scroll_y = 0.0
         self.content_height = float(VIEWPORT_HEIGHT)
@@ -379,6 +394,36 @@ class PygletBrowser(pyglet.window.Window):
     def _url_for(node: Node) -> str | None:
         return node.attrs.get("url") if node.tag == "link" else None
 
+    def _make_box(
+        self,
+        left: float,
+        doc_top: float,
+        width: float,
+        height: float,
+        bg_color: tuple[int, int, int],
+        border_color: tuple[int, int, int],
+    ) -> tuple[pyglet.shapes.Rectangle, pyglet.shapes.Rectangle]:
+        py_y = self._to_pyglet_y(doc_top + height)
+        border = pyglet.shapes.Rectangle(
+            left,
+            py_y,
+            width,
+            height,
+            color=border_color,
+            batch=self.batch,
+            group=self.doc_border_group,
+        )
+        rect = pyglet.shapes.Rectangle(
+            left + 1,
+            py_y + 1,
+            max(1.0, width - 2),
+            max(1.0, height - 2),
+            color=bg_color,
+            batch=self.batch,
+            group=self.doc_bg_group,
+        )
+        return border, rect
+
     def _layout_block(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
         cursor.end_inline_run()
 
@@ -390,6 +435,39 @@ class PygletBrowser(pyglet.window.Window):
                 width=float(content_width),
                 height=float(SPACE_HEIGHT),
             )
+        elif node.tag == "input":
+            default_value = node.text
+            probe = make_label(default_value or " ", style)
+            box_h = float(max(26, probe.content_height + 2 * CONTROL_PAD_Y))
+            box_w = float(content_width)
+            border, rect = self._make_box(
+                float(PADDING),
+                cursor.y,
+                box_w,
+                box_h,
+                INPUT_BG,
+                INPUT_BORDER,
+            )
+            label = make_label(
+                default_value,
+                style,
+                x=PADDING + box_w / 2,
+                y=self._to_pyglet_y(cursor.y + box_h / 2),
+                anchor_x="center",
+                anchor_y="center",
+                batch=self.batch,
+                group=self.doc_fg_group,
+            )
+            item = RenderItem(
+                node=node,
+                label=label,
+                left=float(PADDING),
+                top=cursor.y,
+                width=box_w,
+                height=box_h,
+                box_border=border,
+                box_rect=rect,
+            )
         else:
             label = make_label(
                 node.text,
@@ -399,6 +477,7 @@ class PygletBrowser(pyglet.window.Window):
                 width=content_width,
                 multiline=True,
                 batch=self.batch,
+                group=self.doc_fg_group,
             )
             item = RenderItem(
                 node=node,
@@ -416,6 +495,51 @@ class PygletBrowser(pyglet.window.Window):
         cursor.x = float(PADDING)
 
     def _layout_inline(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
+        if node.tag == "button":
+            probe = make_label(node.text or "Botão", style)
+            natural_w = float(probe.content_width + 2 * CONTROL_PAD_X)
+            actual_h = float(max(26, probe.content_height + 2 * CONTROL_PAD_Y))
+            remaining_w = (PADDING + content_width) - cursor.x
+
+            if cursor.in_inline_run and natural_w > remaining_w:
+                cursor.break_row()
+                remaining_w = float(content_width)
+
+            actual_w = min(natural_w, remaining_w)
+            border, rect = self._make_box(
+                cursor.x,
+                cursor.y,
+                actual_w,
+                actual_h,
+                BTN_VISUAL_BG,
+                BTN_VISUAL_BORDER,
+            )
+            label = make_label(
+                node.text,
+                style,
+                x=cursor.x + actual_w / 2,
+                y=self._to_pyglet_y(cursor.y + actual_h / 2),
+                anchor_x="center",
+                anchor_y="center",
+                batch=self.batch,
+                group=self.doc_fg_group,
+            )
+            item = RenderItem(
+                node=node,
+                label=label,
+                left=cursor.x,
+                top=cursor.y,
+                width=actual_w,
+                height=actual_h,
+                box_border=border,
+                box_rect=rect,
+            )
+            self.items.append(item)
+            cursor.in_inline_run = True
+            cursor.x = item.left + item.width + MARGIN
+            cursor.row_bottom = max(cursor.row_bottom, item.top + item.height)
+            return
+
         natural_w = float(make_label(node.text, style).content_width)
         remaining_w = (PADDING + content_width) - cursor.x
 
@@ -434,6 +558,7 @@ class PygletBrowser(pyglet.window.Window):
             width=int(max(1, draw_w)) if needs_wrap else None,
             multiline=needs_wrap,
             batch=self.batch,
+            group=self.doc_fg_group,
         )
         actual_w = float(label.content_width)
         actual_h = float(label.content_height)
@@ -449,6 +574,7 @@ class PygletBrowser(pyglet.window.Window):
                 thickness=1,
                 color=style.color[:3],
                 batch=self.batch,
+                group=self.doc_fg_group,
             )
 
         item = RenderItem(
@@ -469,8 +595,15 @@ class PygletBrowser(pyglet.window.Window):
 
     def _sync_positions(self) -> None:
         for item in self.items:
+            if item.box_border is not None and item.box_rect is not None:
+                py_y = self._to_pyglet_y(item.top + item.height)
+                item.box_border.y = py_y
+                item.box_rect.y = py_y + 1
             if item.label is not None:
-                item.label.y = self._to_pyglet_y(item.top)
+                if item.node.tag in {"input", "button"}:
+                    item.label.y = self._to_pyglet_y(item.top + item.height / 2)
+                else:
+                    item.label.y = self._to_pyglet_y(item.top)
             if item.underline_line is not None:
                 line_y = self._to_pyglet_y(item.top + item.height - 1)
                 item.underline_line.y = line_y

@@ -1,18 +1,20 @@
 """Conversor simples de HTML para Simplang.
 
 Mapeamento:
-    <h1>             -> <title>
-    <h2>             -> <subtitle:1>
-    <h3>             -> <subtitle:2>
-    <h4>..<h6>       -> <subtitle:3>
-    <p>, <div>, ...  -> <paragrafer>
-    <li>             -> <paragrafer> com prefixo "• "
-    <a href="...">   -> <link url="...">
-    <hr>             -> <space>
-    <title> (head)   -> <title>, só se o documento não tiver <h1>
+    <h1>                 -> <title>
+    <h2>                 -> <subtitle:1>
+    <h3>                 -> <subtitle:2>
+    <h4>..<h6>           -> <subtitle:3>
+    <p>, <div>, ...      -> <paragrafer>
+    <li>                 -> <paragrafer> com prefixo "• "
+    <a href="...">       -> <link url="...">
+    <input>...</input>   -> <input> (block; texto interno é o valor padrão)
+    <button>...</button> -> <button> (inline; apenas visual)
+    <hr>                 -> <space>
+    <title> (head)       -> <title>, só se o documento não tiver <h1>
 
-Limitações: a Simplang não tem aninhamento, então um parágrafo com link é
-dividido em parágrafo / link / parágrafo. Imagens, scripts e estilos são
+Limitações: a Simplang não tem aninhamento, então um parágrafo com link,
+input ou button é dividido em nós separados. Imagens, scripts e estilos são
 ignorados e a formatação inline (negrito, itálico...) é descartada.
 
 Uso:
@@ -65,6 +67,8 @@ class _Converter(HTMLParser):
         self._title_parts: list[str] = []
         self._link_url: str | None = None
         self._link_parts: list[str] = []
+        self._control_tag: str | None = None
+        self._control_parts: list[str] = []
 
     # --- saída -----------------------------------------------------------
 
@@ -89,6 +93,7 @@ class _Converter(HTMLParser):
 
     def _open_link(self, href: str | None) -> None:
         self._close_link()
+        self._close_control()
         if not href:
             return
         self._flush()
@@ -103,6 +108,22 @@ class _Converter(HTMLParser):
         self._link_url = None
         self._link_parts = []
 
+    def _open_control(self, tag: str) -> None:
+        self._close_link()
+        self._close_control()
+        self._flush()
+        self._control_tag = tag
+        self._control_parts = []
+
+    def _close_control(self) -> None:
+        if self._control_tag is None:
+            return
+        text = _clean(self._control_parts)
+        display = "block" if self._control_tag == "input" else "inline"
+        self._emit(Node(tag=self._control_tag, text=text, display=display))
+        self._control_tag = None
+        self._control_parts = []
+
     # --- eventos do HTMLParser ------------------------------------------
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -115,20 +136,28 @@ class _Converter(HTMLParser):
         if tag == "title":
             self._in_title = True
         elif tag in HEADINGS:
+            self._close_control()
             self._flush()
             self._prefix = ""
             self._kind = HEADINGS[tag]
         elif tag in BLOCK_TAGS:
+            self._close_control()
             self._flush()
             self._kind = PARAGRAPH
             self._prefix = LIST_PREFIX if tag == "li" else ""
         elif tag == "br":
-            self._text.append(" ")
+            if self._control_tag is not None:
+                self._control_parts.append(" ")
+            else:
+                self._text.append(" ")
         elif tag == "hr":
+            self._close_control()
             self._flush()
             self._add_space()
         elif tag == "a":
             self._open_link(dict(attrs).get("href"))
+        elif tag in {"input", "button"}:
+            self._open_control(tag)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in IGNORED_TAGS:
@@ -143,7 +172,10 @@ class _Converter(HTMLParser):
             self._title_parts = []
         elif tag == "a":
             self._close_link()
+        elif tag == self._control_tag:
+            self._close_control()
         elif tag in HEADINGS or tag in BLOCK_TAGS:
+            self._close_control()
             self._flush()
             self._kind = PARAGRAPH
             self._prefix = ""
@@ -155,6 +187,8 @@ class _Converter(HTMLParser):
             self._title_parts.append(data)
         elif self._link_url is not None:
             self._link_parts.append(data)
+        elif self._control_tag is not None:
+            self._control_parts.append(data)
         else:
             self._text.append(data)
 
@@ -162,6 +196,7 @@ class _Converter(HTMLParser):
 
     def finish(self) -> list[Node]:
         self._close_link()
+        self._close_control()
         self._flush()
 
         nodes = list(self.nodes)
