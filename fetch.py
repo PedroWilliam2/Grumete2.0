@@ -1,8 +1,8 @@
-"""Busca de páginas por HTTP para o Grumete.
+"""Busca de páginas e envio de formulários por HTTP para o Grumete.
 
-`fetch_page(url)` faz a requisição e devolve a página já convertida para
-Simplang. Qualquer falha vira `FetchError`, cuja mensagem (em português) já é
-própria para mostrar ao usuário.
+`fetch_page(url)` e `submit_form(...)` fazem a requisição e devolvem o resultado
+já convertido para Simplang (`FetchResult`). Qualquer falha vira `FetchError`,
+cuja mensagem (em português) já é própria para mostrar ao usuário.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ _UNREACHABLE_MARKERS = ("network is unreachable", "no route to host")
 
 
 class FetchError(Exception):
-    """Falha ao buscar a página, com mensagem pronta para o usuário."""
+    """Falha ao buscar a página ou enviar formulário, com mensagem pronta para o usuário."""
 
 
 @dataclass
@@ -197,9 +197,11 @@ def build_markup(text: str, content_type: str) -> str:
     return _plain_text_to_markup(text)
 
 
-def fetch_page(
+def _execute_request(
     raw_url: str,
     *,
+    method: str = "GET",
+    payload: dict[str, str] | None = None,
     session: requests.Session | None = None,
     timeout: tuple[float, float] = TIMEOUT,
     total_timeout: float = TOTAL_TIMEOUT,
@@ -208,10 +210,18 @@ def fetch_page(
     url = normalize_url(raw_url)
     host = urlparse(url).hostname or url
     session = session or build_session()
+    verb = (method or "GET").upper()
     started = time.monotonic()
 
     try:
-        with session.get(url, timeout=timeout, stream=True) as resp:
+        req_kwargs: dict[str, object] = {"timeout": timeout, "stream": True}
+        if payload:
+            if verb == "POST":
+                req_kwargs["data"] = payload
+            else:
+                req_kwargs["params"] = payload
+
+        with session.request(verb, url, **req_kwargs) as resp:
             resp.raise_for_status()
             content_type = resp.headers.get("Content-Type", "")
             _check_content_type(content_type)
@@ -262,4 +272,44 @@ def fetch_page(
         size=len(data),
         elapsed=time.monotonic() - started,
         content_type=content_type,
+    )
+
+
+def fetch_page(
+    raw_url: str,
+    *,
+    session: requests.Session | None = None,
+    timeout: tuple[float, float] = TIMEOUT,
+    total_timeout: float = TOTAL_TIMEOUT,
+    max_bytes: int = MAX_BYTES,
+) -> FetchResult:
+    return _execute_request(
+        raw_url,
+        method="GET",
+        payload=None,
+        session=session,
+        timeout=timeout,
+        total_timeout=total_timeout,
+        max_bytes=max_bytes,
+    )
+
+
+def submit_form(
+    raw_url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, str] | None = None,
+    session: requests.Session | None = None,
+    timeout: tuple[float, float] = TIMEOUT,
+    total_timeout: float = TOTAL_TIMEOUT,
+    max_bytes: int = MAX_BYTES,
+) -> FetchResult:
+    return _execute_request(
+        raw_url,
+        method=method,
+        payload=payload or {},
+        session=session,
+        timeout=timeout,
+        total_timeout=total_timeout,
+        max_bytes=max_bytes,
     )

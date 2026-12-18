@@ -8,8 +8,9 @@ Mapeamento:
     <p>, <div>, ...      -> <paragrafer>
     <li>                 -> <paragrafer> com prefixo "• "
     <a href="...">       -> <link url="...">
+    <form ...>           -> agrupa <input> e <button> com form_id, action e method
     <input ...>          -> <input> (block; usa value ou placeholder; ignora hidden)
-    <button>...</button> -> <button> (inline; apenas visual)
+    <button>...</button> -> <button> (inline; apenas visual / disparo de form)
     <hr>                 -> <space>
     <title> (head)       -> <title>, só se o documento não tiver <h1>
 
@@ -42,7 +43,7 @@ HEADINGS = {
 BLOCK_TAGS = {
     "p", "div", "section", "article", "aside", "header", "footer", "main", "nav",
     "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "pre", "table", "tr", "td",
-    "th", "figure", "figcaption", "form", "fieldset", "address", "details", "summary",
+    "th", "figure", "figcaption", "fieldset", "address", "details", "summary",
 }
 
 PARAGRAPH = "paragrafer"
@@ -67,6 +68,8 @@ class _SoupConverter:
         self._kind = PARAGRAPH
         self._buf: list[str] = []
         self._prefix = ""
+        self._form_counter = 0
+        self._form_stack: list[dict[str, str]] = []
 
     def _add_space(self) -> None:
         if self.nodes and self.nodes[-1].tag != SPACE_NODE_TAG:
@@ -87,6 +90,11 @@ class _SoupConverter:
             self._prefix = ""
         self._emit(Node(tag=self._kind, text=text))
 
+    def _current_form_attrs(self) -> dict[str, str]:
+        if not self._form_stack:
+            return {}
+        return dict(self._form_stack[-1])
+
     def _handle_input(self, el: Tag) -> None:
         input_type = _attr_str(el, "type").lower()
         if input_type in HIDDEN_INPUT_TYPES:
@@ -99,13 +107,18 @@ class _SoupConverter:
         self._flush()
         inner = _clean(el.get_text(" ", strip=True))
         default_value = inner or _attr_str(el, "value") or _attr_str(el, "placeholder")
-        self._emit(Node(tag="input", text=default_value, display="block"))
+        attrs = self._current_form_attrs()
+        name = _attr_str(el, "name")
+        if name:
+            attrs["name"] = name
+        self._emit(Node(tag="input", attrs=attrs, text=default_value, display="block"))
 
     def _handle_button(self, el: Tag) -> None:
         self._flush()
         inner = _clean(el.get_text(" ", strip=True))
         label = inner or _attr_str(el, "value") or _attr_str(el, "aria-label") or "Botão"
-        self._emit(Node(tag="button", text=label, display="inline"))
+        attrs = self._current_form_attrs()
+        self._emit(Node(tag="button", attrs=attrs, text=label, display="inline"))
 
     def _handle_link(self, el: Tag) -> None:
         href = _attr_str(el, "href")
@@ -152,6 +165,21 @@ class _SoupConverter:
 
         if tag == "button":
             self._handle_button(node)
+            return
+
+        if tag == "form":
+            self._flush()
+            self._form_counter += 1
+            form_ctx = {
+                "form_id": f"f{self._form_counter}",
+                "action": _attr_str(node, "action"),
+                "method": (_attr_str(node, "method") or "GET").upper(),
+            }
+            self._form_stack.append(form_ctx)
+            for child in node.children:
+                self.walk(child)
+            self._flush()
+            self._form_stack.pop()
             return
 
         if tag in HEADINGS:

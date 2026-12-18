@@ -1,9 +1,9 @@
 """Grumete: navegador de páginas Simplang feito com pyglet.
 
 Uso:
-    python htmlc.py                 # abre a página de exemplo
-    python htmlc.py pagina.txt      # abre um arquivo Simplang
-    python htmlc.py pagina.html     # converte o HTML para Simplang e abre
+    python main.py                 # abre a página de exemplo
+    python main.py pagina.txt      # abre um arquivo Simplang
+    python main.py pagina.html     # converte o HTML para Simplang e abre
 
 Na janela, digite uma URL na barra de endereço e pressione Enter ou clique em "Ir".
 """
@@ -24,7 +24,7 @@ from pyglet.graphics import Group
 from pyglet.gui import TextEntry
 from pyglet.window import key, mouse
 
-from fetch import FetchError, FetchResult, build_session, fetch_page
+from fetch import FetchError, FetchResult, build_session, fetch_page, submit_form
 from html2simplang import html_to_simplang
 from simplang import SPACE_NODE_TAG, Node, Style, parse_document, style_for
 
@@ -305,7 +305,7 @@ class PygletBrowser(pyglet.window.Window):
             self.button_bg.color = BUTTON_HOVER if self._hover_button else BUTTON_COLOR
             self.button_label.text = "Ir"
 
-    # --- carregamento de páginas -----------------------------------------
+    # --- carregamento de páginas e formulários ---------------------------
 
     def _on_commit(self, widget: TextEntry, text: str) -> None:
         self.load(text)
@@ -324,8 +324,59 @@ class PygletBrowser(pyglet.window.Window):
             self._results.put(("ok", fetch_page(raw_url, session=self.session)))
         except FetchError as exc:
             self._results.put(("error", str(exc)))
-        except Exception as exc:  # rede de segurança: nada pode matar a thread em silêncio
+        except Exception as exc:
             self._results.put(("error", f"Erro inesperado: {exc!r}"))
+
+    def _collect_form_data(self, button_item: RenderItem) -> tuple[str, str, dict[str, str]]:
+        form_id = button_item.node.attrs.get("form_id")
+        action = button_item.node.attrs.get("action", "")
+        method = button_item.node.attrs.get("method", "GET").upper()
+
+        target_url = urljoin(self.current_url, action) if action else self.current_url
+
+        payload: dict[str, str] = {}
+        idx = 1
+        for item in self.items:
+            if item.node.tag != "input":
+                continue
+            if form_id and item.node.attrs.get("form_id") != form_id:
+                continue
+            key_name = item.node.attrs.get("name") or f"campo_{idx}"
+            payload[key_name] = item.node.text
+            idx += 1
+
+        return target_url, method, payload
+
+    def _send_form_around(self, button_item: RenderItem) -> None:
+        if self._loading:
+            return
+        target_url, method, payload = self._collect_form_data(button_item)
+        if not target_url:
+            self._set_status("Erro: nenhuma URL/action para enviar o formulário.", "error")
+            return
+
+        self._loading = True
+        self._refresh_button()
+        self._set_status(f"Enviando ({method}) para {target_url}...", "loading")
+        threading.Thread(
+            target=self._submit_form_worker,
+            args=(target_url, method, payload),
+            daemon=True,
+        ).start()
+
+    def _submit_form_worker(self, target_url: str, method: str, payload: dict[str, str]) -> None:
+        try:
+            res = submit_form(
+                target_url,
+                method=method,
+                payload=payload,
+                session=self.session,
+            )
+            self._results.put(("ok", res))
+        except FetchError as exc:
+            self._results.put(("error", str(exc)))
+        except Exception as exc:
+            self._results.put(("error", f"Erro inesperado ao enviar: {exc!r}"))
 
     def _poll_results(self, dt: float) -> None:
         while True:
@@ -646,25 +697,6 @@ class PygletBrowser(pyglet.window.Window):
         if item.label is not None:
             item.label.text = item.node.text
 
-    def _submit_form_around(self, button_item: RenderItem) -> None:
-        """Coleta os inputs anteriores a esse botão e mostra o resumo na barra de status."""
-        try:
-            btn_idx = self.items.index(button_item)
-        except ValueError:
-            btn_idx = len(self.items)
-
-        values: list[str] = []
-        for idx, item in enumerate(self.items[:btn_idx]):
-            if item.node.tag == "input":
-                name = item.node.attrs.get("name") or f"campo {len(values) + 1}"
-                values.append(f"{name}={item.node.text!r}")
-
-        btn_label = button_item.node.text or "Botão"
-        if values:
-            self._set_status(f"[{btn_label}] -> " + ", ".join(values), "ok")
-        else:
-            self._set_status(f"[{btn_label}] clicado (nenhum input antes deste botão)", "info")
-
     def on_resize(self, width: int, height: int) -> None:
         super().on_resize(width, height)
         if self._ready:
@@ -715,7 +747,7 @@ class PygletBrowser(pyglet.window.Window):
 
         clicked_button = self._item_at(x, y, "button")
         if clicked_button is not None:
-            self._submit_form_around(clicked_button)
+            self._send_form_around(clicked_button)
             return
 
         url = self._link_at(x, y)
@@ -737,8 +769,6 @@ class PygletBrowser(pyglet.window.Window):
             if clean:
                 self.focused_input.node.text += clean
                 self._sync_input_label(self.focused_input)
-            return
-        super().on_text(text)
 
     def on_key_press(self, symbol: int, modifiers: int) -> None:
         if self.focused_input is not None:
