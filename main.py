@@ -60,7 +60,7 @@ STATUS_STYLES = {
     "error": ((185, 28, 28), (255, 255, 255, 255)),
 }
 
-SAFE_URL_SCHEMES = {"http", "https", "mailto"}
+SAFE_URL_SCHEMES = {"mailto"}  # esquemas entregues ao sistema; http/https abrem no Grumete
 HTML_SUFFIXES = {".html", ".htm"}
 
 
@@ -102,7 +102,7 @@ class Cursor:
 
 
 def open_url(url: str) -> bool:
-    """Abre a URL no navegador do sistema, só para esquemas seguros."""
+    """Entrega ao sistema uma URL de esquema seguro (ex.: mailto:)."""
     if urlparse(url).scheme.lower() not in SAFE_URL_SCHEMES:
         return False
     webbrowser.open(url)
@@ -526,9 +526,16 @@ class PygletBrowser(pyglet.window.Window):
 
         url = self._link_at(x, y)
         if url:
-            target = urljoin(self.current_url, url)
-            if not open_url(target):
-                self._set_status(f"Erro: link não aberto (esquema não permitido): {target}", "error")
+            self.follow_link(url)
+
+    def follow_link(self, url: str) -> None:
+        """http/https carregam no próprio Grumete; mailto vai para o sistema."""
+        target = urljoin(self.current_url, url)
+        if urlparse(target).scheme.lower() in {"http", "https"}:
+            self.entry.value = target
+            self.load(target)
+        elif not open_url(target):
+            self._set_status(f"Erro: link não aberto (esquema não permitido): {target}", "error")
 
     def on_key_press(self, symbol: int, modifiers: int) -> None:
         if self.entry.focus:
