@@ -8,7 +8,6 @@ Mapeamento:
     <p>, <div>, ...      -> <paragrafer>
     <li>                 -> <paragrafer> com prefixo "• "
     <a href="...">       -> <link url="...">
-    <img src="...">      -> <image url="..."> (texto alternativo como conteúdo; dentro de <a> ganha href)
     <form ...>           -> agrupa <input> e <button> com form_id, action e method
     <input ...>          -> <input> (block; usa value ou placeholder; ignora hidden)
     <button>...</button> -> <button> (inline; apenas visual / disparo de form)
@@ -49,7 +48,6 @@ BLOCK_TAGS = {
 
 PARAGRAPH = "paragrafer"
 LIST_PREFIX = "• "
-MAX_DATA_URI = 200_000  # data: URIs maiores que isso não entram na página
 
 
 def _clean(text: str) -> str:
@@ -122,50 +120,11 @@ class _SoupConverter:
         attrs = self._current_form_attrs()
         self._emit(Node(tag="button", attrs=attrs, text=label, display="inline"))
 
-    def _handle_image(self, el: Tag, href: str = "") -> None:
-        src = _attr_str(el, "src") or _attr_str(el, "data-src")
-        if not src:
-            # srcset: "url1 1x, url2 2x" -> primeira URL
-            src = _attr_str(el, "srcset").split(",")[0].split(" ")[0] if el.get("srcset") else ""
-        if not src or src.lower().startswith("data:image/svg"):
-            return
-        if len(src) > MAX_DATA_URI and src.lower().startswith("data:"):
-            return
-
-        attrs = {"url": src}
-        for dim in ("width", "height"):
-            value = _attr_str(el, dim)
-            if value.isdigit():
-                attrs[dim] = value
-        # pixels de rastreamento (1x1) não valem uma requisição
-        if attrs.get("width", "9").isdigit() and int(attrs.get("width", "9")) <= 2:
-            return
-        if attrs.get("height", "9").isdigit() and int(attrs.get("height", "9")) <= 2:
-            return
-        if href:
-            attrs["href"] = href
-
-        self._flush()
-        self._emit(Node(tag="image", attrs=attrs, text=_attr_str(el, "alt"), display="block"))
-
     def _handle_link(self, el: Tag) -> None:
         href = _attr_str(el, "href")
         if not href:
-            for child in el.children:
-                self.walk(child)
+            self._buf.append(" " + el.get_text(" ", strip=True) + " ")
             return
-
-        images = el.find_all("img")
-        if images:
-            # Link com imagem: a imagem vira clicável e o texto (se houver) vira o link.
-            for img in images:
-                self._handle_image(img, href)
-            text = _clean(el.get_text(" ", strip=True))
-            if text:
-                self._flush()
-                self._emit(Node(tag="link", attrs={"url": href}, text=text, display="inline"))
-            return
-
         self._flush()
         text = _clean(el.get_text(" ", strip=True)) or href
         self._emit(Node(tag="link", attrs={"url": href}, text=text, display="inline"))
@@ -198,10 +157,6 @@ class _SoupConverter:
 
         if tag == "a":
             self._handle_link(node)
-            return
-
-        if tag == "img":
-            self._handle_image(node)
             return
 
         if tag == "input":
