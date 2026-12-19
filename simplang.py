@@ -14,12 +14,14 @@ ATTR_RE = re.compile(
 SPACE_TAGS = {"space", "espace"}
 SPACE_NODE_TAG = "espace"
 DISPLAYS = {"block", "inline"}
+EMPTY_OK_TAGS = {"input", "button", "image"}  # valem mesmo sem texto
 
 TEXT_COLOR = (17, 24, 39, 255)
 HEADING_COLOR = (31, 41, 55, 255)
 LINK_COLOR = (29, 78, 216, 255)
 INPUT_TEXT_COLOR = (55, 65, 81, 255)
 BUTTON_TEXT_COLOR = (255, 255, 255, 255)
+IMAGE_TEXT_COLOR = (107, 114, 128, 255)
 SUBTITLE_SIZES = {1: 18, 2: 15, 3: 13}
 
 
@@ -74,7 +76,7 @@ def parse_document(source: str) -> list[Node]:
         nonlocal current
         if current is not None:
             text = " ".join(html.unescape(current.text).split())
-            if text or current.tag in {"input", "button"}:
+            if text or current.tag in EMPTY_OK_TAGS:
                 current.text = text
                 nodes.append(current)
             current = None
@@ -151,5 +153,8 @@ def style_for(node: Node) -> Style:
 
     if node.tag == "button":
         return Style(12, bold=True, color=BUTTON_TEXT_COLOR)
+
+    if node.tag == "image":
+        return Style(11, color=IMAGE_TEXT_COLOR)  # usado no texto alternativo
 
     return Style(12)

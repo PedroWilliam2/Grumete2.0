@@ -6,6 +6,9 @@ Uso:
     python main.py pagina.html     # converte o HTML para Simplang e abre
 
 Na janela, digite uma URL na barra de endereço e pressione Enter ou clique em "Ir".
+
+Imagens (<image url=...>) são baixadas em segundo plano por `images.py` e mantidas
+na RAM como miniaturas de baixa resolução.
 """
 
 from __future__ import annotations
@@ -16,16 +19,19 @@ import sys
 import threading
 import webbrowser
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import pyglet
 from pyglet.graphics import Group
 from pyglet.gui import TextEntry
+from pyglet.math import Mat4, Vec3
 from pyglet.window import key, mouse
 
 from fetch import FetchError, FetchResult, build_session, fetch_page, submit_form
 from html2simplang import html_to_simplang
+from images import ImageLoader, LoadedImage
 from simplang import SPACE_NODE_TAG, Node, Style, parse_document, style_for
 
 MARGIN = 6
@@ -42,7 +48,13 @@ VIEWPORT_HEIGHT = 520
 MIN_WIDTH = 360
 MIN_HEIGHT = 200
 SCROLL_STEP = 28.0
+RESIZE_DEBOUNCE = 0.08  # segundos sem redimensionar antes de refazer o layout
 BACKGROUND = (1.0, 1.0, 1.0, 1.0)
+
+IMAGE_PLACEHOLDER_SIZE = (200.0, 120.0)
+IMAGE_MAX_PLACEHOLDER_HEIGHT = 600.0
+IMAGE_PLACEHOLDER_BG = (243, 244, 246)
+IMAGE_PLACEHOLDER_BORDER = (209, 213, 219)
 
 TOOLBAR_HEIGHT = 44
 STATUS_HEIGHT = 24
@@ -71,6 +83,23 @@ STATUS_STYLES = {
 
 SAFE_URL_SCHEMES = {"mailto"}  # esquemas entregues ao sistema; http/https abrem no Grumete
 HTML_SUFFIXES = {".html", ".htm"}
+CLICKABLE_TAGS = {"link", "image"}  # só reagem ao clique se tiverem URL
+
+_MISSING = object()
+
+
+class ScrollGroup(Group):
+    """Aplica a rolagem como translação de view: rolar é O(1), sem mexer em cada item."""
+
+    def __init__(self, window: PygletBrowser) -> None:
+        super().__init__(order=0)
+        self.window = window
+
+    def set_state(self) -> None:
+        self.window.view = Mat4.from_translation(Vec3(0.0, self.window.scroll_y, 0.0))
+
+    def unset_state(self) -> None:
+        self.window.view = Mat4()
 
 
 @dataclass
@@ -85,12 +114,20 @@ class RenderItem:
     underline_line: pyglet.shapes.Line | None = None
     box_border: pyglet.shapes.Rectangle | None = None
     box_rect: pyglet.shapes.Rectangle | None = None
+    sprite: pyglet.sprite.Sprite | None = None
 
     def contains(self, doc_x: float, doc_y: float) -> bool:
         return (
             self.left <= doc_x <= self.left + self.width
             and self.top <= doc_y <= self.top + self.height
         )
+
+    def delete(self) -> None:
+        """Libera os objetos gráficos já, sem esperar o coletor de lixo."""
+        for obj in (self.label, self.underline_line, self.box_border, self.box_rect, self.sprite):
+            if obj is not None:
+                obj.delete()
+        self.label = self.underline_line = self.box_border = self.box_rect = self.sprite = None
 
 
 @dataclass
@@ -125,6 +162,19 @@ def in_box(x: float, y: float, box: tuple[float, float, float, float]) -> bool:
     return left <= x <= right and bottom <= y <= top
 
 
+@lru_cache(maxsize=4096)
+def measure_text(text: str, font_size: int, bold: bool) -> tuple[float, float]:
+    """Largura e altura de uma linha de texto. O cache evita recriar rótulos a cada layout."""
+    probe = pyglet.text.Label(text, font_size=font_size, weight="bold" if bold else "normal")
+    size = (float(probe.content_width), float(probe.content_height))
+    probe.delete()
+    return size
+
+
+def measure(text: str, style: Style) -> tuple[float, float]:
+    return measure_text(text, style.font_size, style.bold)
+
+
 def make_label(
     text: str,
     style: Style,
@@ -133,6 +183,7 @@ def make_label(
     y: float = 0,
     width: int | None = None,
     multiline: bool = False,
+    align: str = "left",
     anchor_x: str = "left",
     anchor_y: str = "top",
     batch: pyglet.graphics.Batch | None = None,
@@ -147,6 +198,7 @@ def make_label(
         y=y,
         width=width,
         multiline=multiline,
+        align=align,
         anchor_x=anchor_x,
         anchor_y=anchor_y,
         batch=batch,
@@ -165,18 +217,26 @@ class PygletBrowser(pyglet.window.Window):
             resizable=True,
         )
         self.set_minimum_size(MIN_WIDTH, MIN_HEIGHT)
+        pyglet.gl.glClearColor(*BACKGROUND)
+
         self.nodes = parse_document(markup)
         self.batch = pyglet.graphics.Batch()
-        self.doc_border_group = Group(order=0)
-        self.doc_bg_group = Group(order=1)
-        self.doc_fg_group = Group(order=2)
+        self.scroll_y = 0.0  # precisa existir antes do primeiro desenho (ScrollGroup)
+        self.scroll_group = ScrollGroup(self)
+        self.doc_border_group = Group(order=0, parent=self.scroll_group)
+        self.doc_bg_group = Group(order=1, parent=self.scroll_group)
+        self.doc_fg_group = Group(order=2, parent=self.scroll_group)
         self.items: list[RenderItem] = []
         self.focused_input: RenderItem | None = None
-        self.scroll_y = 0.0
         self.content_height = float(VIEWPORT_HEIGHT)
         self.current_url = ""
 
         self.session = build_session()
+        self.loader = ImageLoader()
+        # url -> LoadedImage (pronta) | str (mensagem de erro) | None (baixando)
+        self._image_state: dict[str, object] = {}
+        self._textures: dict[str, pyglet.image.Texture] = {}
+
         self._loading = False
         self._hover_button = False
         self._status_text = ""
@@ -186,6 +246,7 @@ class PygletBrowser(pyglet.window.Window):
         self.hand_cursor = self.get_system_mouse_cursor(self.CURSOR_HAND)
         self.default_cursor = self.get_system_mouse_cursor(self.CURSOR_DEFAULT)
         self.text_cursor = self.get_system_mouse_cursor(self.CURSOR_TEXT)
+        self._current_cursor = None
 
         self._build_chrome()
         self._ready = True
@@ -290,12 +351,23 @@ class PygletBrowser(pyglet.window.Window):
         self._refit_status()
 
     def _refit_status(self) -> None:
+        """Corta o texto com reticências usando busca binária (poucas medições)."""
         max_width = max(20, self.width - 2 * PADDING)
         text = self._status_text
-        self.status_label.text = text
-        while self.status_label.content_width > max_width and len(text) > 1:
-            text = text[:-1]
-            self.status_label.text = text.rstrip() + "…"
+        label = self.status_label
+        label.text = text
+        if label.content_width <= max_width:
+            return
+
+        lo, hi = 0, len(text)  # maior n tal que text[:n] + "…" cabe
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            label.text = text[:mid].rstrip() + "…"
+            if label.content_width <= max_width:
+                lo = mid
+            else:
+                hi = mid - 1
+        label.text = text[:lo].rstrip() + "…"
 
     def _refresh_button(self) -> None:
         if self._loading:
@@ -383,8 +455,17 @@ class PygletBrowser(pyglet.window.Window):
             try:
                 kind, payload = self._results.get_nowait()
             except queue.Empty:
-                return
+                break
             self._finish_load(kind, payload)
+
+        # Imagens que chegaram: uma única refeita de layout por ciclo, não uma por imagem.
+        changed = False
+        for result in self.loader.drain():
+            if result.url in self._image_state:  # ignora o que sobrou de uma página anterior
+                self._image_state[result.url] = result.image or (result.error or "Erro desconhecido")
+                changed = True
+        if changed:
+            self.rebuild_layout()
 
     def _finish_load(self, kind: str, payload: object) -> None:
         self._loading = False
@@ -401,6 +482,7 @@ class PygletBrowser(pyglet.window.Window):
         self.current_url = result.url
         self.entry.value = result.url
         self.scroll_y = 0.0
+        self._reset_images()
         self.set_caption(f"Grumete — {urlparse(result.url).netloc}")
         self.rebuild_layout()
 
@@ -409,6 +491,34 @@ class PygletBrowser(pyglet.window.Window):
             message += " · a página não tem conteúdo de texto"
         self._set_status(message, "ok")
 
+    # --- imagens ---------------------------------------------------------
+
+    def _reset_images(self) -> None:
+        self.loader.cancel_pending()
+        self._image_state.clear()
+        self._textures.clear()
+
+    def _image_state_for(self, url: str) -> object:
+        """LoadedImage, mensagem de erro (str) ou None se ainda estiver baixando."""
+        state = self._image_state.get(url, _MISSING)
+        if state is _MISSING:
+            state = self.loader.get_cached(url)
+            if state is None:
+                self.loader.request(url, referer=self.current_url or None)
+            self._image_state[url] = state
+        return state
+
+    def _texture_for(self, url: str, image: LoadedImage) -> pyglet.image.Texture:
+        texture = self._textures.get(url)
+        if texture is None:
+            # pitch negativo: o Pillow entrega linhas de cima para baixo, o OpenGL espera o inverso
+            data = pyglet.image.ImageData(
+                image.width, image.height, "RGBA", image.data, pitch=-image.width * 4
+            )
+            texture = data.get_texture()
+            self._textures[url] = texture
+        return texture
+
     # --- coordenadas -----------------------------------------------------
 
     @property
@@ -416,7 +526,8 @@ class PygletBrowser(pyglet.window.Window):
         return max(1.0, self.height - TOOLBAR_HEIGHT - STATUS_HEIGHT)
 
     def _to_pyglet_y(self, doc_top: float) -> float:
-        return self.height - TOOLBAR_HEIGHT - (doc_top - self.scroll_y)
+        """Documento -> janela, sem a rolagem (ela vem da view do ScrollGroup)."""
+        return self.height - TOOLBAR_HEIGHT - doc_top
 
     def _doc_y(self, window_y: float) -> float:
         return (self.height - window_y) - TOOLBAR_HEIGHT + self.scroll_y
@@ -426,17 +537,25 @@ class PygletBrowser(pyglet.window.Window):
 
     # --- layout do conteúdo ---------------------------------------------
 
-    def rebuild_layout(self) -> None:
-        self.batch = pyglet.graphics.Batch()
+    def _clear_items(self) -> None:
+        for item in self.items:
+            item.delete()
         self.items.clear()
         self.focused_input = None
+
+    def rebuild_layout(self) -> None:
+        focused_node = self.focused_input.node if self.focused_input else None
+        self._clear_items()
+        self.batch = pyglet.graphics.Batch()
 
         content_width = max(120, self.width - 2 * PADDING)
         cursor = Cursor()
 
         for node in self.nodes:
             style = style_for(node)
-            if node.display == "block":
+            if node.tag == "image":
+                self._layout_image(node, style, cursor, content_width)
+            elif node.display == "block":
                 self._layout_block(node, style, cursor, content_width)
             else:
                 self._layout_inline(node, style, cursor, content_width)
@@ -444,11 +563,20 @@ class PygletBrowser(pyglet.window.Window):
         bottom = cursor.row_bottom if cursor.in_inline_run else cursor.y
         self.content_height = bottom + PADDING
         self.scroll_y = min(self.scroll_y, self._max_scroll())
-        self._sync_positions()
+
+        if focused_node is not None:  # redimensionar ou chegar uma imagem não tira o foco
+            for item in self.items:
+                if item.node is focused_node:
+                    self._set_focused_input(item)
+                    break
 
     @staticmethod
     def _url_for(node: Node) -> str | None:
-        return node.attrs.get("url") if node.tag == "link" else None
+        if node.tag == "link":
+            return node.attrs.get("url")
+        if node.tag == "image":
+            return node.attrs.get("href")
+        return None
 
     def _make_box(
         self,
@@ -480,6 +608,85 @@ class PygletBrowser(pyglet.window.Window):
         )
         return border, rect
 
+    def _layout_image(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
+        cursor.end_inline_run()
+
+        raw_url = node.attrs.get("url", "").strip()
+        url = urljoin(self.current_url, raw_url) if raw_url else ""
+        state = self._image_state_for(url) if url else "Imagem sem endereço."
+        alt = node.text
+
+        hint_w = float(node.attrs["width"]) if node.attrs.get("width", "").isdigit() else 0.0
+        hint_h = float(node.attrs["height"]) if node.attrs.get("height", "").isdigit() else 0.0
+
+        if isinstance(state, LoadedImage):
+            # A miniatura é redimensionada na GPU para a largura pedida pela página.
+            target_w = min(hint_w or float(state.width), float(content_width))
+            scale = target_w / state.width
+            width, height = state.width * scale, state.height * scale
+            sprite = pyglet.sprite.Sprite(
+                self._texture_for(url, state),
+                x=PADDING,
+                y=self._to_pyglet_y(cursor.y + height),
+                batch=self.batch,
+                group=self.doc_fg_group,
+            )
+            sprite.scale = scale
+            item = RenderItem(
+                node=node,
+                left=float(PADDING),
+                top=cursor.y,
+                width=width,
+                height=height,
+                url=self._url_for(node),
+                sprite=sprite,
+            )
+        else:
+            # Caixa reservada: com width/height na página o layout nem se mexe quando a imagem chega.
+            if hint_w and hint_h:
+                width = min(hint_w, float(content_width))
+                height = min(width * hint_h / hint_w, IMAGE_MAX_PLACEHOLDER_HEIGHT)
+            else:
+                width = min(IMAGE_PLACEHOLDER_SIZE[0], float(content_width))
+                height = IMAGE_PLACEHOLDER_SIZE[1]
+
+            if state is None:
+                caption = alt or "Carregando imagem…"
+            else:
+                caption = f"{alt or 'Imagem'}: {state}"
+            border, rect = self._make_box(
+                float(PADDING), cursor.y, width, height, IMAGE_PLACEHOLDER_BG, IMAGE_PLACEHOLDER_BORDER
+            )
+            label = make_label(
+                caption,
+                style,
+                x=PADDING + width / 2,
+                y=self._to_pyglet_y(cursor.y + height / 2),
+                width=int(max(1, width - 16)),
+                multiline=True,
+                align="center",
+                anchor_x="center",
+                anchor_y="center",
+                batch=self.batch,
+                group=self.doc_fg_group,
+            )
+            item = RenderItem(
+                node=node,
+                left=float(PADDING),
+                top=cursor.y,
+                width=width,
+                height=height,
+                label=label,
+                url=self._url_for(node),
+                box_border=border,
+                box_rect=rect,
+            )
+
+        self.items.append(item)
+        cursor.y = item.top + item.height + MARGIN
+        cursor.row_bottom = cursor.y
+        cursor.x = float(PADDING)
+
     def _layout_block(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
         cursor.end_inline_run()
 
@@ -493,8 +700,8 @@ class PygletBrowser(pyglet.window.Window):
             )
         elif node.tag == "input":
             default_value = node.text
-            probe = make_label(default_value or " ", style)
-            box_h = float(max(INPUT_HEIGHT, probe.content_height + 2 * CONTROL_PAD_Y))
+            _, text_h = measure(default_value or " ", style)
+            box_h = float(max(INPUT_HEIGHT, text_h + 2 * CONTROL_PAD_Y))
             box_w = float(min(content_width, INPUT_MAX_WIDTH))
             border, rect = self._make_box(
                 float(PADDING),
@@ -553,9 +760,9 @@ class PygletBrowser(pyglet.window.Window):
     def _layout_inline(self, node: Node, style: Style, cursor: Cursor, content_width: int) -> None:
         if node.tag == "button":
             btn_text = node.text or "Botão"
-            probe = make_label(btn_text, style)
-            natural_w = max(BUTTON_MIN_WIDTH, float(probe.content_width + 2 * CONTROL_PAD_X))
-            actual_h = max(BUTTON_HEIGHT, float(probe.content_height + 2 * CONTROL_PAD_Y))
+            text_w, text_h = measure(btn_text, style)
+            natural_w = max(BUTTON_MIN_WIDTH, text_w + 2 * CONTROL_PAD_X)
+            actual_h = max(BUTTON_HEIGHT, text_h + 2 * CONTROL_PAD_Y)
             remaining_w = (PADDING + content_width) - cursor.x
 
             if cursor.in_inline_run and natural_w > remaining_w:
@@ -597,7 +804,7 @@ class PygletBrowser(pyglet.window.Window):
             cursor.row_bottom = max(cursor.row_bottom, item.top + item.height)
             return
 
-        natural_w = float(make_label(node.text, style).content_width)
+        natural_w, _ = measure(node.text, style)
         remaining_w = (PADDING + content_width) - cursor.x
 
         if cursor.in_inline_run and natural_w > remaining_w:
@@ -650,37 +857,26 @@ class PygletBrowser(pyglet.window.Window):
         cursor.x = item.left + item.width + MARGIN
         cursor.row_bottom = max(cursor.row_bottom, item.top + item.height)
 
-    def _sync_positions(self) -> None:
-        for item in self.items:
-            if item.box_border is not None and item.box_rect is not None:
-                py_y = self._to_pyglet_y(item.top + item.height)
-                item.box_border.y = py_y
-                item.box_rect.y = py_y + 1
-            if item.label is not None:
-                if item.node.tag in {"input", "button"}:
-                    item.label.y = self._to_pyglet_y(item.top + item.height / 2)
-                else:
-                    item.label.y = self._to_pyglet_y(item.top)
-            if item.underline_line is not None:
-                line_y = self._to_pyglet_y(item.top + item.height - 1)
-                item.underline_line.y = line_y
-                item.underline_line.y2 = line_y
-
     # --- interação e formulário ------------------------------------------
 
-    def _item_at(self, x: float, window_y: float, tag: str) -> RenderItem | None:
+    def _hit(self, x: float, window_y: float) -> RenderItem | None:
+        """Item interativo sob o ponteiro (uma única varredura por evento)."""
         from_top = self.height - window_y
         if not (TOOLBAR_HEIGHT <= from_top <= self.height - STATUS_HEIGHT):
             return None
         doc_y = self._doc_y(window_y)
         for item in self.items:
-            if item.node.tag == tag and item.contains(x, doc_y):
+            if item.top > doc_y:
+                break  # os itens vêm ordenados por `top`; o resto está abaixo do ponteiro
+            tag = item.node.tag
+            if tag in CLICKABLE_TAGS:
+                if not item.url:
+                    continue
+            elif tag not in {"input", "button"}:
+                continue
+            if item.contains(x, doc_y):
                 return item
         return None
-
-    def _link_at(self, x: float, window_y: float) -> str | None:
-        item = self._item_at(x, window_y, "link")
-        return item.url if item else None
 
     def _set_focused_input(self, target: RenderItem | None) -> None:
         if self.focused_input is target:
@@ -701,15 +897,23 @@ class PygletBrowser(pyglet.window.Window):
         super().on_resize(width, height)
         if self._ready:
             self._layout_chrome()
-            self.rebuild_layout()
+            # Refazer o layout é caro: espera o usuário parar de arrastar a borda.
+            pyglet.clock.unschedule(self._relayout)
+            pyglet.clock.schedule_once(self._relayout, RESIZE_DEBOUNCE)
+
+    def _relayout(self, dt: float) -> None:
+        self.rebuild_layout()
 
     def on_close(self) -> None:
         pyglet.clock.unschedule(self._poll_results)
+        pyglet.clock.unschedule(self._relayout)
+        self.loader.close()
         super().on_close()
 
     def on_mouse_scroll(self, x: int, y: int, scroll_x: float, scroll_y: float) -> None:
-        self.scroll_y = min(max(0.0, self.scroll_y - scroll_y * SCROLL_STEP), self._max_scroll())
-        self._sync_positions()
+        # Arredondar evita texto borrado por posições fracionárias.
+        target = round(self.scroll_y - scroll_y * SCROLL_STEP)
+        self.scroll_y = float(min(max(0.0, target), self._max_scroll()))
 
     def on_mouse_motion(self, x: int, y: int, dx: int, dy: int) -> None:
         hover_button = in_box(x, y, self._button_box)
@@ -717,17 +921,18 @@ class PygletBrowser(pyglet.window.Window):
             self._hover_button = hover_button
             self._refresh_button()
 
-        if (
-            hover_button
-            or self._link_at(x, y) is not None
-            or self._item_at(x, y, "button") is not None
-        ):
+        hit = self._hit(x, y)
+        tag = hit.node.tag if hit is not None else None
+        if hover_button or tag in {"link", "image", "button"}:
             cursor = self.hand_cursor
-        elif in_box(x, y, self.entry.aabb) or self._item_at(x, y, "input") is not None:
+        elif tag == "input" or in_box(x, y, self.entry.aabb):
             cursor = self.text_cursor
         else:
             cursor = self.default_cursor
-        self.set_mouse_cursor(cursor)
+
+        if cursor is not self._current_cursor:  # só troca quando muda
+            self._current_cursor = cursor
+            self.set_mouse_cursor(cursor)
 
     def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> None:
         if button != mouse.LEFT:
@@ -738,21 +943,19 @@ class PygletBrowser(pyglet.window.Window):
             self.load(self.entry.value)
             return
 
-        clicked_input = self._item_at(x, y, "input")
-        if clicked_input is not None:
-            self._set_focused_input(clicked_input)
+        hit = self._hit(x, y)
+        if hit is not None and hit.node.tag == "input":
+            self._set_focused_input(hit)
             return
 
         self._set_focused_input(None)
-
-        clicked_button = self._item_at(x, y, "button")
-        if clicked_button is not None:
-            self._send_form_around(clicked_button)
+        if hit is None:
             return
 
-        url = self._link_at(x, y)
-        if url:
-            self.follow_link(url)
+        if hit.node.tag == "button":
+            self._send_form_around(hit)
+        elif hit.url:
+            self.follow_link(hit.url)
 
     def follow_link(self, url: str) -> None:
         """http/https carregam no próprio Grumete; mailto vai para o sistema."""
@@ -798,7 +1001,6 @@ class PygletBrowser(pyglet.window.Window):
             self.entry.on_text(lines[0])
 
     def on_draw(self) -> None:
-        pyglet.gl.glClearColor(*BACKGROUND)
         self.clear()
         self.batch.draw()
         self.ui_batch.draw()  # por último: cobre o conteúdo que rola por baixo das barras
