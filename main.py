@@ -829,8 +829,8 @@ O que é Simplang?
     Linguagem de marcação criada por mim em sei lá 5 horas ela é bem simples mas cumpre bem seu papel mais detalhes em:
 </paragrafer>
 
-<link url=https://foda-se.com>
-Documentação
+<link url=https://bing.com>
+Bing
 </link>
 
 <space>
@@ -850,7 +850,7 @@ Funciona?
 </subtitle:3>
 
 <paragrafer>
-Sem duvidas não para acessar um Google mas pretendo avançar no projeto
+Mais ou menos 
 </paragrafer>
 
 </page>"""
