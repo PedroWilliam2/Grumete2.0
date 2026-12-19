@@ -14,12 +14,14 @@ ATTR_RE = re.compile(
 SPACE_TAGS = {"space", "espace"}
 SPACE_NODE_TAG = "espace"
 DISPLAYS = {"block", "inline"}
+EMPTY_OK_TAGS = {"input", "button", "image"}  # valem mesmo sem texto
 
 TEXT_COLOR = (17, 24, 39, 255)
 HEADING_COLOR = (31, 41, 55, 255)
 LINK_COLOR = (29, 78, 216, 255)
 INPUT_TEXT_COLOR = (55, 65, 81, 255)
 BUTTON_TEXT_COLOR = (255, 255, 255, 255)
+IMAGE_TEXT_COLOR = (107, 114, 128, 255)
 SUBTITLE_SIZES = {1: 18, 2: 15, 3: 13}
 
 
@@ -66,6 +68,8 @@ def parse_document(source: str) -> list[Node]:
     - O fechamento é tolerante: `</subtitle>` fecha `<subtitle:1>`.
     - Uma tag aberta sem fechamento é encerrada quando outra tag começa.
     - Entidades (&lt; &gt; &amp; ...) são decodificadas no texto e nos atributos.
+    - `<style>...</style>` (veja simplass.py) vira um nó de tag "style" com o texto bruto;
+      quem renderiza o remove da lista com `simplass.apply_styles`.
     """
     nodes: list[Node] = []
     current: Node | None = None
@@ -73,8 +77,11 @@ def parse_document(source: str) -> list[Node]:
     def commit() -> None:
         nonlocal current
         if current is not None:
-            text = " ".join(html.unescape(current.text).split())
-            if text or current.tag in {"input", "button"}:
+            if current.tag == "style":
+                text = html.unescape(current.text).strip()  # CSS precisa das quebras de linha
+            else:
+                text = " ".join(html.unescape(current.text).split())
+            if text or current.tag in EMPTY_OK_TAGS:
                 current.text = text
                 nodes.append(current)
             current = None
@@ -91,6 +98,10 @@ def parse_document(source: str) -> list[Node]:
 
         if tag == "page":
             commit()
+            if not closing:
+                page_attrs = parse_attrs(raw_attrs or "")
+                if page_attrs:  # class/id/style da página: viram um nó "page" (veja simplass)
+                    nodes.append(Node(tag="page", attrs=page_attrs))
             continue
 
         if tag in SPACE_TAGS:
@@ -129,7 +140,13 @@ def serialize_node(node: Node) -> str:
 
 
 def serialize_document(nodes: list[Node]) -> str:
-    parts = ["<page>", *(serialize_node(node) for node in nodes), "</page>"]
+    body = list(nodes)
+    page_attrs = ""
+    if body and body[0].tag == "page":
+        page_attrs = "".join(
+            f' {key}="{html.escape(value, quote=True)}"' for key, value in body.pop(0).attrs.items()
+        )
+    parts = [f"<page{page_attrs}>", *(serialize_node(node) for node in body), "</page>"]
     return "\n\n".join(parts) + "\n"
 
 
@@ -151,5 +168,8 @@ def style_for(node: Node) -> Style:
 
     if node.tag == "button":
         return Style(12, bold=True, color=BUTTON_TEXT_COLOR)
+
+    if node.tag == "image":
+        return Style(11, color=IMAGE_TEXT_COLOR)  # usado no texto alternativo
 
     return Style(12)
